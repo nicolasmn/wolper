@@ -263,10 +263,10 @@ export class TaskProfile {
 
 // ─── Filters (run before scoring) ───────────────────────────────────
 
-/** True when the prompt fits the model's context window at all. */
-export function fitsContext(contextLength: number, analysis: AnalysisResult): boolean {
+/** True when the prompt and any reserved output fit the context window. */
+export function fitsContext(contextLength: number, analysis: AnalysisResult, outputTokens = 0): boolean {
   if (contextLength <= 0) return true
-  return (analysis.estimatedInputTokens || 0) <= contextLength
+  return (analysis.estimatedInputTokens || 0) + outputTokens <= contextLength
 }
 
 function fitsCapabilities(profile: ModelProfile, analysis: AnalysisResult): boolean {
@@ -275,9 +275,10 @@ function fitsCapabilities(profile: ModelProfile, analysis: AnalysisResult): bool
     (!analysis.needsAudio || profile.supportsAudio)
 }
 
-/** Match both live and sleeping replicas against the same input requirements. */
-export function fitsInput(profile: ModelProfile, analysis: AnalysisResult): boolean {
-  return fitsCapabilities(profile, analysis) && fitsContext(profile.contextLength, analysis)
+function fitsModelContext(model: ModelInfo, analysis: AnalysisResult): boolean {
+  const { profile, upstreamId } = model
+  if (upstreamId && !profile.contextLengthKnown) return true
+  return fitsContext(profile.contextLength, analysis, upstreamId ? analysis.maxOutputTokens : 0)
 }
 
 export function supportsThinking(profile: ModelProfile): boolean {
@@ -285,18 +286,43 @@ export function supportsThinking(profile: ModelProfile): boolean {
   return Array.isArray(values) && values.length ? values.some(requestsThinking) : profile.supportsThinking
 }
 
+type InputFit = 'match' | 'fallback' | 'incompatible'
+
+/** Keep Ollama's default level available if no replica accepts an exact name. */
+function thinkingInputFit(model: ModelInfo, analysis: AnalysisResult): InputFit {
+  const requested = analysis.clientThinking
+  if (!requestsThinking(requested)) return 'match'
+  const { profile } = model
+  const nativeNamedLevel = analysis.native && !model.upstreamId && typeof requested === 'string'
+  const values = profile.thinking?.values
+  if (Array.isArray(values) && values.length) {
+    if (!values.some(requestsThinking)) return 'incompatible'
+    return nativeNamedLevel && !values.includes(requested) ? 'fallback' : 'match'
+  }
+  if (profile.supportsThinking) return nativeNamedLevel ? 'fallback' : 'match'
+  return model.capabilitiesDeclared ? 'incompatible' : 'fallback'
+}
+
+export function fitsVirtualInput(model: ModelInfo, analysis: AnalysisResult, alias: string, decisionOnly: boolean): boolean {
+  const { profile } = model
+  if (profile.supportsDecision !== decisionOnly) return false
+  if (analysis.needsEmbeddings ? !profile.isEmbedding : profile.isEmbedding || profile.isSpeechSynthesis) return false
+  if (!fitsCapabilities(profile, analysis) || !fitsModelContext(model, analysis)) return false
+  if (alias === 'auto-think' && !supportsThinking(profile)) return false
+  return decisionOnly || thinkingInputFit(model, analysis) !== 'incompatible'
+}
+
 /** A named model may support unadvertised features. A known task or context
  *  mismatch is conclusive even if capability metadata is missing. */
-export function namedInputFit(model: ModelInfo, analysis: AnalysisResult): 'match' | 'unknown' | 'incompatible' {
+export function namedInputFit(model: ModelInfo, analysis: AnalysisResult): InputFit {
   const { profile } = model
   if (analysis.needsEmbeddings) return 'match'
-  if (!profile.isChatCapable || (profile.contextLengthKnown && !fitsContext(profile.contextLength, analysis))) {
+  if (!profile.isChatCapable || (profile.contextLengthKnown && !fitsModelContext(model, analysis))) {
     return 'incompatible'
   }
-  if (fitsCapabilities(profile, analysis) && (!requestsThinking(analysis.clientThinking) || supportsThinking(profile))) {
-    return 'match'
-  }
-  return model.capabilitiesDeclared ? 'incompatible' : 'unknown'
+  const thinking = thinkingInputFit(model, analysis)
+  if (thinking === 'incompatible' || fitsCapabilities(profile, analysis)) return thinking
+  return model.capabilitiesDeclared ? 'incompatible' : 'fallback'
 }
 
 // ─── Signals ────────────────────────────────────────────────────────

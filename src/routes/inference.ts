@@ -109,17 +109,20 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
           return
         }
 
+        const openAIChat = endpoint === '/v1/chat/completions'
+        // Ollama renders the template without generating. Its OpenAI SSE
+        // writer omits the debug information, so request the JSON response.
+        const renderOnly = (native || openAIChat) && reqBody._debug_render_only === true
+        const bufferedRender = renderOnly && openAIChat && reqBody.stream === true
+        const streaming = !renderOnly && (route.stream === 'ndjson' ? reqBody.stream !== false : !!(route.stream && reqBody.stream))
         // Decision requests must always validate capability and criteria limits.
-        const cached = native || task === 'systemone' ? null :
+        const cached = native || renderOnly || task === 'systemone' ? null :
           requestRouter.peekCachedRouting?.(reqBody, task) ?? requestRouter.peekSignalCache?.(reqBody, task)
         const endpointType = task === 'messages' ? 'chat' : task
-        // Ollama renders the template as a single JSON response without generating.
-        const renderOnly = native && reqBody._debug_render_only === true
-        const streaming = route.stream === 'ndjson' ? !renderOnly && reqBody.stream !== false : !!(route.stream && reqBody.stream)
         const analysis = cached ? undefined : requestRouter.analyzeRequest(reqBody, task)
         if (analysis && task !== 'systemone' && task !== 'embeddings') {
           analysis.native = native
-          if (native) {
+          if (native || renderOnly) {
             analysis.isStreaming = streaming
             // Empty requests control residency. Raw prompts, templates, token
             // contexts and infill have no chat-completions equivalent.
@@ -131,14 +134,16 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
         history.registerAbortController(requestId, controller)
 
         const candidates = cached ?? await selectCandidatesOrHandleError({
-          requestId, reqBody, taskType: task, res, requestHistoryManager: history, logger, selectionErrorMessage, signal,
+          requestId, endpoint, reqBody, taskType: task, res, requestHistoryManager: history, logger, selectionErrorMessage, signal,
           selectFn: body => requestRouter[route.select](body, signal, undefined, analysis),
         })
         if (!candidates) return
         history.recordSelection(requestId, candidates, analysis?.decision)
 
         const handled = await tryCandidatesWithRetry({
-          ...deps, requestId, reqBody, endpoint, res, rawBody: raw, candidates, signal, analysis,
+          ...deps, requestId, endpoint, res, candidates, signal, analysis,
+          reqBody: bufferedRender ? { ...reqBody, stream: false } : reqBody,
+          rawBody: bufferedRender ? null : raw,
           stream: streaming ? route.stream : undefined,
           tokensFromResult: route.tokens, responseContentFrom: route.content,
           successLog: route.successLog,
@@ -157,7 +162,7 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
         if (!native) return next(error)
         const err = error as RouterError
         if (isAbortError(err) || signal.aborted) finishAborted(history, requestId)
-        else if (handleSelectionError(err, res, requestId, selectionErrorMessage, logger)) {
+        else if (handleSelectionError(err, res, requestId, selectionErrorMessage, logger, endpoint)) {
           history.finishRequest(requestId, { status: 'rejected', responseStatus: res.statusCode || 404, error: err.message })
         } else {
           history.finishRequest(requestId, { status: 'failed', responseStatus: res.headersSent ? res.statusCode : 500, error: err.message })

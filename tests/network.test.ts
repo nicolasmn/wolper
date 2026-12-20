@@ -321,6 +321,112 @@ describe('DiscoveryManager.tryWakeNodesForRequest', () => {
     } finally { discovery.stopPeriodicProbe() }
   })
 
+  it.each([
+    ['auto', { think: true }],
+    ['auto-fast', { reasoning_effort: 'high' }],
+    ['auto-local', { think: true }],
+  ])('wakes a thinking replica of %s when a text-only server is live', async (model, thinking) => {
+    const text = 'http://192.168.1.11:8888'
+    const thinker = 'http://192.168.1.12:8888'
+    const mac = 'aa:bb:cc:dd:ee:12'
+    const discovery = new DiscoveryManager({ openaiNodes: [
+      { url: text, models: { plain: { id: 'm', capabilities: [] } } },
+      { url: thinker, mac, models: { reasoning: { id: 'm', capabilities: ['thinking'] } } },
+    ] })
+    const router = new RequestRouter(discovery, new LoadManager())
+    let asleep = true
+    try {
+      mockRequest.mockImplementation(async (url: string) => {
+        if (url.startsWith(thinker) && asleep) throw new Error('asleep')
+        return { statusCode: 200, body: { json: async () => ({ data: [{ id: 'm' }] }) } }
+      })
+      expect(await discovery.initialize()).toBe(1)
+      const request = router.selectForChat({ model, ...thinking, messages: [{ role: 'user', content: 'hi' }] })
+      await jest.advanceTimersByTimeAsync(500)
+      expect(mockSendWakeOnLan).toHaveBeenCalledWith(mac)
+      asleep = false
+      await jest.advanceTimersByTimeAsync(4000)
+      await expect(request).resolves.toMatchObject([{ nodeHost: thinker }])
+    } finally { discovery.stopPeriodicProbe() }
+  })
+
+  it.each([
+    { url: 'http://192.168.1.12:8888' },
+    { url: 'http://127.0.0.1:8888', mac: 'aa:bb:cc:dd:ee:12' },
+  ])('uses the live named replica when the thinking replica at $url cannot wake', async unavailable => {
+    const live = 'http://192.168.1.11:8888'
+    const discovery = new DiscoveryManager({ openaiNodes: [
+      { url: live, models: { local: 'm' } },
+      { ...unavailable, models: { local: { id: 'm', capabilities: ['thinking'] } } },
+    ] })
+    const router = new RequestRouter(discovery, new LoadManager())
+    try {
+      mockRequest.mockResolvedValue({
+        statusCode: 200, body: { json: async () => ({ data: [{ id: 'm' }] }) },
+      })
+      expect(await discovery.initialize()).toBe(2)
+      discovery.markNodeUnreachable(unavailable.url)
+      await expect(router.selectForChat({
+        model: 'local', reasoning_effort: 'high', messages: [{ role: 'user', content: 'hi' }],
+      })).resolves.toMatchObject([{ nodeHost: live }])
+      expect(mockSendWakeOnLan).not.toHaveBeenCalled()
+    } finally { discovery.stopPeriodicProbe() }
+  })
+
+  it('wakes the named Ollama replica with the exact thinking level', async () => {
+    const low = 'http://192.168.1.11:11434'
+    const high = 'http://192.168.1.12:11434'
+    const mac = 'aa:bb:cc:dd:ee:12'
+    const discovery = new DiscoveryManager({ ollamaNodes: [low, high] })
+    const router = new RequestRouter(discovery, new LoadManager())
+    try {
+      mockRequest.mockImplementation(async (url: string) => {
+        const data = url.endsWith('/api/tags') ? { models: [{ name: 'm' }] }
+          : url.endsWith('/api/show') ? { capabilities: ['completion', 'thinking'], thinking: {
+            values: [url.startsWith(high) ? 'high' : 'low'],
+          } } : { models: [] }
+        return { statusCode: 200, body: { json: async () => data } }
+      })
+      expect(await discovery.initialize()).toBe(2)
+      discovery.getNodes().get(high)!.mac = mac
+      discovery.markNodeUnreachable(high)
+      const body = { model: 'm', think: 'high', messages: [{ role: 'user', content: 'hi' }] }
+      const analysis = { ...router.analyzeRequest(body, 'chat'), native: true }
+      const request = router.selectForChat(body, undefined, undefined, analysis)
+      await jest.advanceTimersByTimeAsync(500)
+      expect(mockSendWakeOnLan).toHaveBeenCalledWith(mac)
+      await jest.advanceTimersByTimeAsync(4000)
+      await expect(request).resolves.toMatchObject([{ nodeHost: high }])
+    } finally { discovery.stopPeriodicProbe() }
+  })
+
+  it.each(['local', 'auto'])('wakes a replica with enough prompt and output context for %s', async model => {
+    const small = 'http://192.168.1.11:8888'
+    const large = 'http://192.168.1.12:8888'
+    const mac = 'aa:bb:cc:dd:ee:12'
+    const discovery = new DiscoveryManager({ openaiNodes: [
+      { url: small, models: { local: { id: 'm', contextLength: 128 } } },
+      { url: large, mac, models: { local: { id: 'm', contextLength: 256 } } },
+    ] })
+    const router = new RequestRouter(discovery, new LoadManager())
+    let asleep = true
+    try {
+      mockRequest.mockImplementation(async (url: string) => {
+        if (url.startsWith(large) && asleep) throw new Error('asleep')
+        return { statusCode: 200, body: { json: async () => ({ data: [{ id: 'm' }] }) } }
+      })
+      expect(await discovery.initialize()).toBe(1)
+      const request = router.selectForChat({
+        model, max_completion_tokens: 128, messages: [{ role: 'user', content: 'hi' }],
+      })
+      await jest.advanceTimersByTimeAsync(500)
+      expect(mockSendWakeOnLan).toHaveBeenCalledWith(mac)
+      asleep = false
+      await jest.advanceTimersByTimeAsync(4000)
+      await expect(request).resolves.toMatchObject([{ nodeHost: large }])
+    } finally { discovery.stopPeriodicProbe() }
+  })
+
   it('admits only supported requests joining auto while the first catalog is empty', async () => {
     const url = 'http://192.168.1.12:8888'
     const discovery = new DiscoveryManager({ openaiNodes: [{ url, mac: 'aa:bb:cc:dd:ee:12', models: {
@@ -551,10 +657,13 @@ describe('DiscoveryManager.tryWakeNodesForRequest', () => {
     const awake = new DiscoveryManager(config)
     const restarted = new DiscoveryManager(config)
     try {
-      mockRequest.mockResolvedValue(reply({ data: [{ id: 'm', loaded: true }, { id: 'text', loaded: true, capabilities: [] }] }))
+      mockRequest.mockResolvedValue(reply({ data: [{ id: 'm', loaded: true, created: 1714314000 }, { id: 'text', loaded: true, capabilities: [] }] }))
       expect(await awake.initialize()).toBe(1)
       mockRequest.mockRejectedValue(new Error('asleep'))
       expect(await restarted.initialize()).toBe(0)
+      expect(new RequestRouter(restarted, new LoadManager()).getModelCatalog()).toContainEqual(
+        expect.objectContaining({ id: 'm', created: 1714314000 }),
+      )
       expect(mockSendWakeOnLan).not.toHaveBeenCalled()
       expect(restarted.tryWakeNodesForRequest('m', makeAnalysis({ endpointType: 'responses' }))).toBe(false)
       expect(restarted.tryWakeNodesForRequest('text', makeAnalysis({ needsVision: true }))).toBe(false)

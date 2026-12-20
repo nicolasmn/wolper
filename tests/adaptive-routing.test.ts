@@ -32,11 +32,21 @@ async function waitFor(condition: () => boolean) {
   expect(condition()).toBe(true)
 }
 
-async function route(upstream: express.Express, models: Record<string, ModelProfileData>) {
+async function route(
+  upstream: express.Express,
+  models: Record<string, ModelProfileData>,
+  replicaModels?: Record<string, ModelProfileData>,
+) {
   const node = await listen(upstream)
   servers.push(node)
   const host = serverUrl(node)
-  const discovery = makeDiscovery({ [host]: models })
+  const catalogs = { [host]: models }
+  if (replicaModels) {
+    const replica = await listen(upstream)
+    servers.push(replica)
+    catalogs[serverUrl(replica)] = replicaModels
+  }
+  const discovery = makeDiscovery(catalogs)
   const inventory = discovery.inventory.get(host)!
   inventory.loaded = { models: [loaded(embedder)], updatedAt: Date.now() }
   const load = new LoadManager({ maxConcurrentPerNode: 1 })
@@ -72,7 +82,7 @@ describe('reasoning controls', () => {
       if (received.length === 1) res.sendStatus(503)
       else res.json({ model: req.body.model, choices: [] })
     })
-    const { base, router, history } = await route(upstream, { one: named, two: binary, [embedder]: embedding })
+    const { base, router, history } = await route(upstream, { two: binary, [embedder]: embedding }, { one: named })
     router.configureTuning({ ...tuningDefaults, adaptiveReasoning: true })
     const response = await postJson(base, '/v1/chat/completions', { model: 'auto-fast', messages })
     expect(response.status).toBe(200)
@@ -91,9 +101,9 @@ describe('reasoning controls', () => {
       if (received.length === 1) res.sendStatus(503)
       else res.json({ model: req.body.model, choices: [], usage: { completion_tokens: 32 } })
     })
-    const { base, router, history, inventory } = await route(upstream, {
-      plain: {}, low: { ...named, thinking: { values: ['low'] } }, one: named, two: binary, [embedder]: embedding,
-    })
+    const { base, router, history, discovery } = await route(upstream, {
+      plain: {}, low: { ...named, thinking: { values: ['low'] } }, one: named, [embedder]: embedding,
+    }, { two: binary })
     router.configureTuning({ ...tuningDefaults, adaptiveReasoning: true })
     const response = await postJson(base, '/v1/chat/completions', { model: 'auto-fast', messages, reasoning_effort: 'high' })
     expect(response.status).toBe(200)
@@ -101,8 +111,23 @@ describe('reasoning controls', () => {
       { model: 'one', messages, reasoning_effort: 'high' },
       { model: 'two', messages, reasoning_effort: 'high' },
     ])
-    expect(history.getRecentRequests()[0].decision).toBeUndefined()
-    expect(inventory.models.get('two')!.workloads?.short?.output).toEqual({ high: 32 })
+    const request = history.getRecentRequests()[0]
+    expect(request.decision).toBeUndefined()
+    const selected = discovery.getNodes().get(request.selectedNode!)?.models.get('two')
+    expect(selected?.workloads?.short?.output).toEqual({ high: 32 })
+  })
+
+  it.each([429, 503])('does not try another model on the same host after HTTP %s', async status => {
+    const upstream = express().use(express.json())
+    const requests = jest.fn()
+    upstream.post('/v1/chat/completions', (req, res) => {
+      requests(req.body.model)
+      res.sendStatus(status)
+    })
+    const { base } = await route(upstream, { one: named, two: binary })
+    const response = await postJson(base, '/v1/chat/completions', { model: 'auto-fast', messages })
+    expect(response.status).toBe(status)
+    expect(requests).toHaveBeenCalledTimes(1)
   })
 
   it('passes through explicit auto-fast controls on native, OpenAI and Messages routes', async () => {

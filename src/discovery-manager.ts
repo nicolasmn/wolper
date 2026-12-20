@@ -5,7 +5,7 @@ import {
 } from './models.js'
 import { resolveNodeMemoryBytes, type NodeMemoryEntry, type OpenAINodeConfig } from './config.js'
 import type { RouterSettings } from './router-settings.js'
-import { DEFAULT_KEEP_ALIVE_MS, estimateFootprint, fitsInput, namedInputFit } from './routing-score.js'
+import { DEFAULT_KEEP_ALIVE_MS, estimateFootprint, fitsVirtualInput, namedInputFit } from './routing-score.js'
 import { ema, observeWorkload, type InferencePlan, type PromptUsage } from './inference-plan.js'
 import { createLogger } from './logger.js'
 import { MetricsStore, type PersistedModelMetrics } from './metrics-store.js'
@@ -181,6 +181,7 @@ export class DiscoveryManager {
       newModels.map(async (modelName) => {
         const profile = await this._fetchCloudProfile(modelName)
         const modelInfo = new ModelInfo(modelName, profile.architecture || '', 0, profile)
+        modelInfo.capabilitiesDeclared = profile.capabilities.size > 0
         modelInfo.lastSeen = Date.now()
         node.models.set(modelName, modelInfo)
         logger.debug({ modelName, supportsTools: profile.supportsTools, supportsThinking: profile.supportsThinking }, 'Cloud model profile fetched')
@@ -608,7 +609,11 @@ export class DiscoveryManager {
           ))
           newModelNames.push(name)
         }
-        node.models.get(name)!.lastSeen = Date.now()
+        const model = node.models.get(name)!
+        model.lastSeen = Date.now()
+        // Ollama uses the modification time for its OpenAI model catalog.
+        const modified = typeof raw.modified_at === 'string' ? Date.parse(raw.modified_at) : NaN
+        model.created = modified >= 0 ? Math.floor(modified / 1000) : undefined
       }
       if (newModelNames.length > 0) {
         await Promise.allSettled(newModelNames.map(async (name) => {
@@ -626,6 +631,7 @@ export class DiscoveryManager {
               const model = node.models.get(name)
               if (model) {
                 model.profile = profile
+                model.capabilitiesDeclared = Array.isArray((showData as { capabilities?: unknown } | null)?.capabilities)
                 if (!model.family && profile.architecture) model.family = profile.architecture
               }
             } else {
@@ -771,34 +777,44 @@ export class DiscoveryManager {
     return false
   }
 
-  /** Named requests can target a server with no capability metadata. Prefer
-   *  matching replicas, including sleeping ones, whenever they are known. */
-  hasFittingReplica(name: string, analysis: AnalysisResult): boolean {
+  /** Prefer matching replicas, including sleeping ones that can be woken. */
+  hasFittingReplica(name: string, analysis: AnalysisResult, excludedHosts?: ReadonlySet<string>): boolean {
     for (const node of this.inventory.values()) {
-      if (node.discoveryRejected || !supportsRequest(node, analysis) || disabledModelsStore.isDisabled(node.host, name)) continue
+      if (node.discoveryRejected || excludedHosts?.has(node.host) || !supportsRequest(node, analysis) ||
+          disabledModelsStore.isDisabled(node.host, name)) continue
+      const wakeMac = this._requestWakeMac(node)
+      if (!node.reachable && !wakeMac) continue
       const current = node.models.get(name)
       if (current && namedInputFit(current, analysis) === 'match') return true
-      const waking = this.#openaiWakes.get(node.host)?.models.get(name)
+      const waking = wakeMac ? this.#openaiWakes.get(node.host)?.models.get(name) : undefined
       if (waking && namedInputFit(waking, analysis) === 'match') return true
     }
     return false
   }
 
-  fitsNamedInput(model: ModelInfo, analysis: AnalysisResult, requireFit = false): boolean {
+  fitsNamedInput(model: ModelInfo, analysis: AnalysisResult, requireFit = false, excludedHosts?: ReadonlySet<string>): boolean {
     const fit = namedInputFit(model, analysis)
-    return fit === 'match' || (fit === 'unknown' && !requireFit && !this.hasFittingReplica(model.name, analysis))
+    return fit === 'match' || (fit === 'fallback' && !requireFit && !this.hasFittingReplica(model.name, analysis, excludedHosts))
+  }
+
+  private _requestWakeMac(node: NodeInfo): string | undefined {
+    if (node.cloud || node.discoveryRejected || !node.mac || this._isLocalhost(node.host)) return
+    return node.mac
   }
 
   /** Start or join an existing wake for eligible offline nodes. */
-  tryWakeNodesForRequest(model: string, analysis: AnalysisResult, options: { decisionOnly?: boolean } = {}): boolean {
+  tryWakeNodesForRequest(model: string, analysis: AnalysisResult, options: {
+    decisionOnly?: boolean
+    excludedHosts?: ReadonlySet<string>
+  } = {}): boolean {
     let triggered = false
     for (const [host, node] of this.inventory) {
-      if (node.cloud || node.discoveryRejected || !supportsRequest(node, analysis)) continue
+      if (options.excludedHosts?.has(host)) continue
+      const mac = this._requestWakeMac(node)
+      if (!mac || !supportsRequest(node, analysis)) continue
       const wake = this.#openaiWakes.get(host)
       if (node.reachable && !wake) continue
-      if (this._isLocalhost(host)) continue
-      if (!node.mac) continue
-      if (!this._offlineNodeCouldServe(node, model, analysis, options.decisionOnly, wake?.models)) continue
+      if (!this._offlineNodeCouldServe(node, model, analysis, options.decisionOnly, wake?.models, options.excludedHosts)) continue
       if (node.provider === 'openai') {
         const pending = wake?.pending ?? new Map<string, Set<AnalysisResult>>()
         const requests = pending.get(model) ?? new Set<AnalysisResult>()
@@ -806,7 +822,7 @@ export class DiscoveryManager {
         pending.set(model, requests)
         if (!wake) this.#openaiWakes.set(host, { models: new Map(node.models), pending })
       }
-      if (!wake) this._triggerWol(host, node.mac)
+      if (!wake) this._triggerWol(host, mac)
       triggered = true
     }
     return triggered
@@ -845,24 +861,19 @@ export class DiscoveryManager {
     analysis: AnalysisResult,
     decisionOnly = false,
     models: ReadonlyMap<string, ModelInfo> = node.models,
+    excludedHosts?: ReadonlySet<string>,
   ): boolean {
     if (models.size === 0) return false
     if (!VIRTUAL_MODELS.has(model)) {
       if (disabledModelsStore.isDisabled(node.host, model)) return false
       const modelInfo = models.get(model)
       return !!modelInfo && modelInfo.profile.supportsDecision === decisionOnly &&
-        (decisionOnly || this.fitsNamedInput(modelInfo, analysis))
+        (decisionOnly || this.fitsNamedInput(modelInfo, analysis, false, excludedHosts))
     }
 
     for (const modelInfo of models.values()) {
       if (disabledModelsStore.isDisabled(node.host, modelInfo.name)) continue
-      const { profile } = modelInfo
-      if (profile.supportsDecision !== decisionOnly) continue
-      if (analysis.needsEmbeddings && !profile.isEmbedding) continue
-      if (!analysis.needsEmbeddings && (profile.isEmbedding || profile.isSpeechSynthesis)) continue
-      if (!fitsInput(profile, analysis)) continue
-      if (model === 'auto-think' && !profile.supportsThinking) continue
-      return true
+      if (fitsVirtualInput(modelInfo, analysis, model, decisionOnly)) return true
     }
     return false
   }

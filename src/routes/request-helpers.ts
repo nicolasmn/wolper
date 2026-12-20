@@ -13,7 +13,7 @@ import type { RequestRouter, RoutingCandidate, RouterError } from '../request-ro
 import type { AnalysisResult } from '../request-analyzer.js'
 import { failedToConnect } from '../network.js'
 import { applyControls, isNativeGeneration } from '../reasoning.js'
-import { OpenAIChatStream, toChatCompletion, fromChatCompletion } from '../openai-chat.js'
+import { chatChoiceCount, OpenAIChatStream, toChatCompletion, fromChatCompletion } from '../openai-chat.js'
 import type { PromptUsage } from '../inference-plan.js'
 import { cloudUsageStore } from '../cloud-usage.js'
 
@@ -140,16 +140,25 @@ function maybeRefreshCloudUsage(apiKey: string): void {
   cloudUsageStore.refresh().catch(() => { /* ignore — background refresh */ })
 }
 
+function sendModelNotFound(res: Response, endpoint: string, message: string): void {
+  res.status(404).json({
+    error: endpoint === '/v1/chat/completions'
+      ? { code: 'model_not_found', type: 'invalid_request_error', message: 'Model not found' }
+      : message,
+  })
+}
+
 export function handleSelectionError(
   err: RouterError,
   res: Response,
   requestId: string,
   contextMessage: string,
   routeLogger: ReturnType<typeof createLogger>,
+  endpoint: string,
 ): boolean {
   if (err?.statusCode === 404 || err?.code === 'MODEL_NOT_FOUND') {
     routeLogger.warn({ requestId, err: err.message }, contextMessage)
-    res.status(404).json({ error: err.message })
+    sendModelNotFound(res, endpoint, err.message)
     return true
   }
   if (err?.code === 'MODEL_NOT_DECISION' || err?.code === 'CRITERIA_LIMIT') {
@@ -183,6 +192,7 @@ function respondNoCandidates(
 
 export interface SelectCandidatesOptions {
   requestId: string
+  endpoint: string
   signal?: AbortSignal
   reqBody: Record<string, unknown>
   taskType: string
@@ -215,7 +225,7 @@ export async function selectCandidatesOrHandleError(
     return candidates
   } catch (err) {
     const routerErr = err as RouterError
-    const handled = handleSelectionError(routerErr, res, requestId, selectionErrorMessage, routeLogger)
+    const handled = handleSelectionError(routerErr, res, requestId, selectionErrorMessage, routeLogger, opts.endpoint)
     if (handled) {
       const isDecisionError = routerErr.code === 'MODEL_NOT_DECISION'
       const isUnavailable = routerErr.code === 'MODEL_UNAVAILABLE'
@@ -263,13 +273,19 @@ function upstreamErrorMessage(err: RouterError): string {
   return detail
 }
 
-function categorizeFailure(err: RouterError): { failureCategory: string; retryHint: string } {
+function httpFailureCategory(status: number | undefined) {
+  if (status === 404) return 'model_not_found'
+  if (status === 400 || status === 413 || status === 422) return 'invalid_request'
+  if (status === 429 || status === 503) return 'capacity'
+}
+
+type HttpFailureCategory = ReturnType<typeof httpFailureCategory>
+
+function categorizeFailure(err: RouterError, httpCategory: HttpFailureCategory): { failureCategory: string; retryHint: string } {
   const statusCode = err?.statusCode ?? 0
   if (isAbortError(err)) return { failureCategory: 'client_abort', retryHint: 'no_retry' }
-  if (statusCode === 404) return { failureCategory: 'model_not_found', retryHint: 'no_retry' }
-  if ([400, 413, 422].includes(statusCode)) return { failureCategory: 'invalid_request', retryHint: 'no_retry' }
-  if (statusCode === 429 || statusCode === 503 || err?.message === 'Node busy')
-    return { failureCategory: 'capacity', retryHint: 'retry_later' }
+  if (httpCategory) return { failureCategory: httpCategory, retryHint: httpCategory === 'capacity' ? 'retry_later' : 'no_retry' }
+  if (err?.message === 'Node busy') return { failureCategory: 'capacity', retryHint: 'retry_later' }
   if (err?.code === 'UND_ERR_HEADERS_TIMEOUT' || err?.code === 'UND_ERR_BODY_TIMEOUT' || err?.code === 'ETIMEDOUT')
     return { failureCategory: 'timeout', retryHint: 'switch_model' }
   if (failedToConnect(err) || ['ECONNRESET', 'ECONNABORTED', 'UND_ERR_SOCKET'].includes(err?.code ?? ''))
@@ -540,13 +556,13 @@ async function sendInference(dispatch: Dispatch, timeout: number, signal?: Abort
 
 /** A node key belongs to the router. A rejected key or a malformed response
  *  is a gateway error, while validation and capacity errors concern the caller. */
-function chatFailure(err: RouterError) {
+function chatFailure(err: RouterError, category: HttpFailureCategory) {
   const status = err.statusCode ?? 0
-  if (status === 404) return { status, type: 'invalid_request_error', message: 'Model not found' }
-  if ([400, 413, 422].includes(status)) {
+  if (category === 'model_not_found') return { status, type: 'invalid_request_error', message: 'Model not found' }
+  if (category === 'invalid_request') {
     return { status, type: 'invalid_request_error', message: 'Chat server rejected the request' }
   }
-  if (status === 429 || status === 503) {
+  if (category === 'capacity') {
     const value = err.retryAfter
     const retryAfter = typeof value === 'string' && (/^\d+$/.test(value) || new Date(value).toUTCString() === value) ? value : undefined
     return { status, type: status === 429 ? 'rate_limit_error' : 'server_error', message: 'Chat server busy', retryAfter }
@@ -556,15 +572,16 @@ function chatFailure(err: RouterError) {
 
 function sendChatFailure(res: Response, endpoint: string, error: ReturnType<typeof chatFailure>): void {
   const { status, type, message, retryAfter } = error
+  if (status === 404) return sendModelNotFound(res, endpoint, message)
   if (retryAfter) res.setHeader('Retry-After', retryAfter)
   res.status(status).json({ error: isNativeGeneration(endpoint) ? message : { message, type } })
 }
 
 // Check each fallback only when the previous attempt finishes. A probe or an
 // admin action can change the inventory while we wait for the first server.
-function* availableCandidates(candidates: RoutingCandidate[], discovery: DiscoveryManager) {
+function* availableCandidates(candidates: RoutingCandidate[], discovery: DiscoveryManager, initial: boolean) {
   for (const [index, candidate] of candidates.entries()) {
-    if (index === 0 || discovery.isModelAvailable(candidate.nodeHost, candidate.modelInfo)) {
+    if ((initial && index === 0) || discovery.isModelAvailable(candidate.nodeHost, candidate.modelInfo)) {
       yield { index, candidate }
     }
   }
@@ -655,7 +672,9 @@ async function streamResponse(opts: InferenceRequest, attempt: Attempt) {
   }
 
   const native = isNativeGeneration(endpoint)
-  const chatStream = dispatch.openai ? new OpenAIChatStream(candidate.modelInfo, endpoint, observe, reqBody.n) : null
+  const chatStream = dispatch.openai || chatChoiceCount(endpoint, reqBody.n) > 1
+    ? new OpenAIChatStream(candidate.modelInfo, endpoint, observe, reqBody.n)
+    : null
   if (stream === 'sse') {
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
   } else if (native && (chatStream || !resp.headers['content-type'])) {
@@ -688,9 +707,19 @@ async function streamResponse(opts: InferenceRequest, attempt: Attempt) {
   // the client connection writable long enough to send a protocol error.
   async function* renderStream() {
     let lineBuffer = ''
+    let previousChunkEndedWithCR = false
+    const append = (text: string) => {
+      if (chatStream && text) {
+        // SSE accepts CR, LF and CRLF, including a CRLF split between chunks.
+        if (previousChunkEndedWithCR && text.startsWith('\n')) text = text.slice(1)
+        previousChunkEndedWithCR = text.endsWith('\r')
+        text = text.replace(/\r\n?/g, '\n')
+      }
+      lineBuffer += text
+    }
     try {
       for await (const chunk of resp.body) {
-        lineBuffer += decoder.write(chunk)
+        append(decoder.write(chunk))
         let nl = lineBuffer.indexOf('\n')
         const outputLines: string[] = []
         while (nl !== -1) {
@@ -708,7 +737,7 @@ async function streamResponse(opts: InferenceRequest, attempt: Attempt) {
       yield chatStream ? chatStream.fail() : failNativeStream()
       return
     }
-    lineBuffer += decoder.end()
+    append(decoder.end())
     const last = lineBuffer ? renderLine(lineBuffer, native ? '\n' : '') : ''
     const output = last + (chatStream?.push(null) ?? '')
     if (output) yield output
@@ -743,7 +772,9 @@ async function bufferedResponse(opts: InferenceRequest, attempt: Attempt) {
   const { candidate, dispatch, resp } = attempt
   const { nodeHost, modelName } = candidate
   let result = await resp.body.json()
-  if (dispatch.openai) result = fromChatCompletion(result, endpoint, candidate.modelInfo, reqBody.n)
+  if (dispatch.openai || (reqBody._debug_render_only !== true && chatChoiceCount(endpoint, reqBody.n) > 1)) {
+    result = fromChatCompletion(result, endpoint, candidate.modelInfo, reqBody.n)
+  }
   let modelLoadMs = extractLoadDurationMs(result)
 
   if (!dispatch.openai && isLoadOnlyResponse(result) && !isResidencyRequest(endpoint, reqBody)) {
@@ -830,11 +861,12 @@ async function tryCandidate(opts: InferenceRequest, candidate: RoutingCandidate,
       return
     }
 
-    const { failureCategory, retryHint } = categorizeFailure(err)
-    const chatError = chat ? chatFailure(err) : undefined
+    const httpCategory = httpFailureCategory(err.statusCode)
+    const { failureCategory, retryHint } = categorizeFailure(err, httpCategory)
+    const chatError = chat ? chatFailure(err, httpCategory) : undefined
     const responseStatus = res.headersSent ? res.statusCode : chatError?.status ?? err.statusCode ?? 503
     const disconnected = connecting && failedToConnect(err)
-    const safeRetry = disconnected || (connecting && (err.statusCode === 429 || err.statusCode === 503))
+    const safeRetry = disconnected || (connecting && httpCategory === 'capacity')
     const retry = !res.headersSent && (safeRetry || (!chat && !opts.stream))
     logger.warn({ requestId, nodeHost, modelName, err: err.message }, retry ? opts.failureLog : 'Upstream request failed')
     if (failureCategory !== 'invalid_request') discoveryManager.recordModelFailure(nodeHost, modelName, err)
@@ -871,29 +903,35 @@ function finishFailure(opts: InferenceRequest, failure: AttemptFailure): boolean
 }
 
 export async function tryCandidatesWithRetry(opts: InferenceRequest): Promise<boolean> {
-  const { endpoint, reqBody, signal, discoveryManager, requestRouter } = opts
+  const { endpoint, reqBody, res, signal, discoveryManager, requestRouter } = opts
   let candidates = opts.candidates
   let failure: AttemptFailure | undefined
-  let disconnected: RoutingCandidate | undefined
+  const attemptedHosts = new Set<string>()
   const rejectedHosts = new Set<string>()
+  const chat = isChatEndpoint(endpoint)
 
-  // Exhaust live replicas before waking. Load has been released by the time
-  // polling starts. A stale service can trigger at most one wake per request.
-  for (let round = 0; round < 2; round++) {
-    for (const { index, candidate } of availableCandidates(candidates, discoveryManager)) {
-      if (signal?.aborted) break
+  // Exhaust the original candidates, check current availability once, then
+  // allow one wake cycle. Only a wake can make a disconnected host retryable.
+  for (let round = 0; round < 3; round++) {
+    for (const { index, candidate } of availableCandidates(candidates, discoveryManager, round === 0)) {
+      if (signal?.aborted || res.destroyed) break
+      if (rejectedHosts.has(candidate.nodeHost) || attemptedHosts.has(candidate.nodeHost)) continue
       failure = await tryCandidate(opts, candidate, round === 0 && index === 0)
       if (!failure) return true
       if (!failure.retry) return finishFailure(opts, failure)
-      if (failure.disconnected) disconnected ??= candidate
-      else rejectedHosts.add(candidate.nodeHost)
+      if (chat) {
+        attemptedHosts.add(candidate.nodeHost)
+        if (!failure.disconnected) rejectedHosts.add(candidate.nodeHost)
+      }
     }
-    if (round || !disconnected || !isChatEndpoint(endpoint) || signal?.aborted) break
-    const woken = await requestRouter.wakeAfterConnectFailure(disconnected, rejectedHosts, reqBody, signal, opts.analysis)
-    if (!woken?.length) break
-    candidates = woken
+    if (round === 2 || !failure || !chat || signal?.aborted || res.destroyed) break
+    const wake = round === 1
+    candidates = await requestRouter.selectChatRetryCandidates(opts.candidates[0], reqBody, {
+      rejectedHosts: wake ? rejectedHosts : attemptedHosts, signal, analysis: opts.analysis, wake,
+    }) ?? []
+    if (wake) attemptedHosts.clear()
   }
-  if (signal?.aborted) {
+  if (signal?.aborted || res.destroyed) {
     abortRequest(opts)
     return true
   }

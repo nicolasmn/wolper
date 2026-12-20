@@ -175,6 +175,7 @@ export function setupOllamaRoutes(
           return node.loaded?.models.map(m => ({
             name: m.name, model: m.name, size: m.size, size_vram: m.sizeVram,
             digest: '', expires_at: '0001-01-01T00:00:00Z', context_length: m.contextLength ?? 0,
+            details: { parent_model: '', format: '', family: '', families: [], parameter_size: '', quantization_level: '' },
           })) ?? []
         }
         const resp = await request(`${node.host}/api/ps`, {

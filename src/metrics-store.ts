@@ -9,7 +9,7 @@ const logger = createLogger('metrics')
 
 export interface PersistedModelMetrics {
   /** Last known chat model for waking a configured node after a router restart. */
-  openai?: { id: string; capabilities?: string[]; context_length: number; owned_by?: string }
+  openai?: { id: string; capabilities?: string[]; context_length: number; owned_by?: string; created?: number }
   workloads?: Workloads
   recentTps: number
   recentTtft: number
@@ -142,7 +142,7 @@ export function saveMetrics(
       modelRecord[name] = {
         openai: m.upstreamId ? {
           id: m.upstreamId, capabilities: m.capabilitiesDeclared ? m.profile.capabilityList : undefined,
-          context_length: m.profile.contextLength, owned_by: m.owner,
+          context_length: m.profile.contextLength, owned_by: m.owner, created: m.created,
         } : undefined,
         workloads: m.workloads,
         recentTps: m.recentTps,

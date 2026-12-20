@@ -38,10 +38,10 @@ interface Replica {
   upstreamModel: string
   mac?: string
   loaded?: true
-  outcomes: Outcome[]
+  outcomes: Array<Outcome | (() => Outcome)>
 }
 
-function primary(outcomes: Outcome[], loaded?: true): Replica {
+function primary(outcomes: Replica['outcomes'], loaded?: true): Replica {
   return { url: host, upstreamModel: 'vendor/m', mac, loaded, outcomes }
 }
 
@@ -60,7 +60,8 @@ async function startChat(replicas: Replica[], stream = false) {
     }
     attempts.push(JSON.parse(String(opts.body)).model)
     connect()
-    const outcome = replica.outcomes.shift()
+    const next = replica.outcomes.shift()
+    const outcome = typeof next === 'function' ? next() : next
     if (typeof outcome === 'string') throw Object.assign(new Error('connection failed'), { code: outcome })
     if (typeof outcome === 'number') return { statusCode: outcome, headers: {}, body: { dump: async () => {} } }
     await outcome
@@ -136,6 +137,28 @@ it.each([429, 503])('wakes a disconnected replica without replaying the live HTT
   expect(history.getRecentRequests()[0]).toMatchObject({ status: 'success', selectedNode: host, attemptCount: 3 })
 })
 
+it.each([429, 503])('wakes an eligible sleeping replica after HTTP %s', async status => {
+  const peerMac = '02:00:00:00:00:02'
+  const { post, attempts, history } = await startChat([
+    primary([() => {
+      // Discovery can mark a capacity-rejected host offline concurrently.
+      discovery.markNodeUnreachable(host)
+      return status
+    }]),
+    { url: peer, mac: peerMac, upstreamModel: 'vendor/peer', outcomes: [] },
+  ])
+  discovery.markNodeUnreachable(peer)
+
+  const waking = new Promise<void>(resolve => { wake.mockImplementationOnce(async () => resolve()) })
+  const response = post()
+  await Promise.race([waking, response])
+  await jest.advanceTimersByTimeAsync(5000)
+  expect((await response).status).toBe(200)
+  expect(wake.mock.calls).toEqual([[peerMac]])
+  expect(attempts).toEqual(['vendor/m', 'vendor/peer'])
+  expect(history.getRecentRequests()[0]).toMatchObject({ status: 'success', selectedNode: peer, attemptCount: 2 })
+})
+
 it('serves from a live replica before sending a wake packet', async () => {
   const { post, connecting, attempts, history } = await startChat([
     primary(['ECONNREFUSED'], true),
@@ -148,6 +171,27 @@ it('serves from a live replica before sending a wake packet', async () => {
   expect(wake).not.toHaveBeenCalled()
   expect(attempts).toEqual(['vendor/m', 'vendor/peer'])
   expect(history.getRecentRequests()[0]).toMatchObject({ status: 'success', selectedNode: peer })
+})
+
+it.each([429, 503, 'ECONNREFUSED'])('checks for newly available replicas after %s before waking', async failure => {
+  const { post, connecting, attempts, history, load } = await startChat([
+    primary([() => {
+      load.decrementLoad(peer)
+      return failure
+    }]),
+    { url: peer, upstreamModel: 'vendor/peer', outcomes: [] },
+  ])
+  load.incrementLoad(peer)
+  const response = post()
+  await Promise.race([connecting, response])
+  await jest.advanceTimersByTimeAsync(5000)
+  const reply = await response
+  expect(reply.status).toBe(200)
+  expect(await reply.text()).toContain('awake')
+  expect(wake).not.toHaveBeenCalled()
+  expect(attempts).toEqual(['vendor/m', 'vendor/peer'])
+  expect(history.getRecentRequests()[0]).toMatchObject({ status: 'success', selectedNode: peer, attemptCount: 2 })
+  expect(load.getSnapshot()).toEqual({})
 })
 
 it('does not redispatch a chat cancelled while waiting for wake', async () => {

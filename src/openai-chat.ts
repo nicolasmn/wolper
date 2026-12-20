@@ -16,7 +16,8 @@ function chatMessages(messages: Body[], supportsThinking: boolean, rawBody?: Buf
   const pending: Array<{ name: unknown; id: string }> = []
   let history: Body[] | undefined
   return messages.map((message, index) => {
-    const { role, content, thinking, images, tool_calls: calls, tool_call_id: callId, tool_name: toolName } = message
+    const { content, thinking, images, tool_calls: calls, tool_call_id: callId, tool_name: toolName } = message
+    const role = typeof message.role === 'string' ? message.role.toLowerCase() : message.role
     const result: Body = { role, content: content ?? '' }
     if (supportsThinking && role === 'assistant' && typeof thinking === 'string' && thinking) {
       result.reasoning_content = thinking
@@ -127,7 +128,7 @@ function ollamaToolCall(call: ToolCall, index: number) {
   return { id: call.id, function: { index: call.index ?? index, name: call.function.name, arguments: args } }
 }
 
-function choiceCount(endpoint: string, n: unknown): number {
+export function chatChoiceCount(endpoint: string, n: unknown): number {
   return endpoint === '/v1/chat/completions' && typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : 1
 }
 
@@ -140,7 +141,7 @@ function choiceIndex(choice: Choice, count: number): number {
 
 export function fromChatCompletion(result: unknown, endpoint: string, model: ModelInfo, n?: unknown): Body {
   const response = result as Completion & Body
-  const count = choiceCount(endpoint, n)
+  const count = chatChoiceCount(endpoint, n)
   if (response?.error || !Array.isArray(response?.choices) || response.choices.length !== count) {
     throw new Error('Invalid chat completion response')
   }
@@ -181,6 +182,7 @@ function ollamaChunk(endpoint: string, message: Message, logprobs?: Choice['logp
  *  usage event consistent for both downstream protocols. */
 export class OpenAIChatStream {
   private data: string[] = []
+  private firstLine = true
   private calls = new Map<number, ToolCall>()
   private usage?: Completion['usage']
   private readonly expectedChoices: number
@@ -196,7 +198,7 @@ export class OpenAIChatStream {
     private observe: (event: Body) => void,
     n?: unknown,
   ) {
-    this.expectedChoices = choiceCount(endpoint, n)
+    this.expectedChoices = chatChoiceCount(endpoint, n)
   }
 
   private get native() { return this.endpoint !== '/v1/chat/completions' }
@@ -213,7 +215,12 @@ export class OpenAIChatStream {
   // A blank line ends an SSE event. A null line flushes the last event at EOF.
   push(line: string | null): string {
     if (this.done) return ''
+    if (this.firstLine) {
+      this.firstLine = false
+      if (line?.startsWith('\uFEFF')) line = line.slice(1)
+    }
     if (line && line !== '\r') {
+      if (line.startsWith(':')) return this.native ? '' : ': heartbeat\n\n'
       if (line.startsWith('data:')) this.data.push(line.slice(5).trim())
       return ''
     }

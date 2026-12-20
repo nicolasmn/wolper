@@ -16,7 +16,7 @@ import {
   computeEvictionSignal,
   computeWarmSignal,
   estimateFootprint,
-  fitsInput,
+  fitsVirtualInput,
   scoreCandidate,
   supportsThinking,
 } from './routing-score.js'
@@ -113,6 +113,7 @@ export interface RoutingCandidate {
   modelInfo: ModelInfo
   score: number
   forcedModel?: boolean
+  selectionAlias?: string
   plan?: InferencePlan
   rationale?: ScoreBreakdown
 }
@@ -257,7 +258,10 @@ export class RequestRouter {
   ): Promise<RoutingCandidate[] | null> {
     const waitingForOpenAI = this.discovery.isOpenAIWakePending(model)
     // A partial startup catalog can temporarily hide the only capable replica.
-    const wake = { requireFit: !VIRTUAL_MODELS.has(model) && this.discovery.hasFittingReplica(model, analysis) }
+    const wake = {
+      requireFit: !VIRTUAL_MODELS.has(model) && this.discovery.hasFittingReplica(model, analysis, rejectedHosts),
+      rejectedHosts,
+    }
     const timeout = waitingForOpenAI ? OPENAI_WAKE_TIMEOUT_MS : WOL_WAIT_TIMEOUT_MS
     const deadline = Date.now() + timeout
     while (Date.now() < deadline) {
@@ -265,7 +269,6 @@ export class RequestRouter {
       await new Promise<void>((r) => setTimeout(r, WOL_POLL_INTERVAL_MS))
       if (signal?.aborted) return null
       const candidates = this._selectCandidates(model, analysis, reqBody, options, wake)
-        ?.filter(candidate => !rejectedHosts?.has(candidate.nodeHost))
       if (candidates?.length) {
         logger.info({ model }, 'Node came online after WoL — routing request')
         return candidates
@@ -297,23 +300,29 @@ export class RequestRouter {
     return this._waitForWol(model, analysis, reqBody, signal, options)
   }
 
-  /** A probe can still show a sleeping server as live. Recover the original
-   * selection without consuming a new override or retrying a busy replica. */
-  async wakeAfterConnectFailure(
-    failed: RoutingCandidate,
-    rejectedHosts: ReadonlySet<string>,
+  /** Reuse the original selection, bypassing cached rankings and new overrides. */
+  async selectChatRetryCandidates(
+    original: RoutingCandidate,
     body: Record<string, unknown>,
-    signal?: AbortSignal,
-    analysis?: AnalysisResult,
+    { rejectedHosts, signal, analysis, wake }: {
+      rejectedHosts: ReadonlySet<string>
+      signal?: AbortSignal
+      analysis?: AnalysisResult
+      wake: boolean
+    },
   ): Promise<RoutingCandidate[] | null> {
     if (signal?.aborted) return null
     // Only non-native chat can arrive here via a cache hit without analysis.
     const request = analysis ?? { ...this.analyzeRequest(body, 'chat'), native: false }
-    const original = typeof body.model === 'string' && body.model || 'auto'
-    const model = !failed.forcedModel && VIRTUAL_MODELS.has(original) ? original : failed.modelName
-    if (!this.discovery.tryWakeNodesForRequest(model, request)) return null
-    const candidates = await this._waitForWol(model, request, body, signal, {}, rejectedHosts)
-    if (failed.forcedModel) this._tagForced(candidates)
+    const model = original.forcedModel ? original.modelName : original.selectionAlias ?? original.modelName
+    let candidates: RoutingCandidate[] | null
+    if (wake) {
+      if (!this.discovery.tryWakeNodesForRequest(model, request, { excludedHosts: rejectedHosts })) return null
+      candidates = await this._waitForWol(model, request, body, signal, {}, rejectedHosts)
+    } else {
+      candidates = this._selectCandidates(model, request, body, {}, { requireFit: false, rejectedHosts })
+    }
+    if (original.forcedModel) this._tagForced(candidates)
     return candidates
   }
 
@@ -420,7 +429,7 @@ export class RequestRouter {
 
     // Both caches can reuse scores after checking the current turn's requirements.
     const scope = analysis?.endpointType ?? task
-    const useCache = !forcedModel && !analysis?.native
+    const useCache = !forcedModel && !analysis?.native && !analysis?.requiresOllama
     const peeked = useCache ? this.peekCachedRouting(reqBody, scope, analysis) : null
     if (peeked) {
       logger.debug({ model: peeked[0]?.modelName, node: peeked[0]?.nodeHost }, 'Conversation cache hit — reusing routing decision')
@@ -809,22 +818,22 @@ export class RequestRouter {
     analysis: AnalysisResult,
     reqBody: Record<string, unknown>,
     options: SelectionOptions = {},
-    wake?: { requireFit: boolean },
+    recovery?: { requireFit: boolean; rejectedHosts?: ReadonlySet<string> },
   ): RoutingCandidate[] | null {
     if (options.decisionOnly) {
       options = { decisionOnly: true, maxCriteria: maxChoiceCriteria(reqBody) }
     }
     const isVirtual = VIRTUAL_MODELS.has(model)
     if (isVirtual) {
-      return this._selectVirtual(model, analysis, options)
+      return this._selectVirtual(model, analysis, options, recovery?.rejectedHosts)
     }
     try {
-      return this._selectConcrete(model, analysis, options, wake?.requireFit)
+      return this._selectConcrete(model, analysis, options, recovery?.requireFit, recovery?.rejectedHosts)
     } catch (err) {
       const routerErr = err as RouterError
-      // The requested name was known when wake began. A partial catalog
-      // during startup must never turn that request into a different model.
-      if (routerErr.code === 'MODEL_NOT_FOUND' && wake) return null
+      // Recovery keeps the original model when the catalog changes.
+      if (routerErr.code === 'MODEL_NOT_FOUND' && recovery) return null
+      if (routerErr.code === 'MODEL_NOT_DECISION' && recovery?.rejectedHosts) return null
       if (routerErr.code === 'MODEL_NOT_FOUND' && this.fallbackToAuto) {
         logger.warn(
           { model },
@@ -840,6 +849,7 @@ export class RequestRouter {
     alias: string,
     analysis: AnalysisResult,
     options: SelectionOptions = {},
+    excludedHosts?: ReadonlySet<string>,
   ): RoutingCandidate[] | null {
     const nodes = this.discovery.getNodes()
     let candidates: RoutingCandidate[] = []
@@ -848,33 +858,24 @@ export class RequestRouter {
     const { decisionOnly = false, maxCriteria = 0 } = options
 
     for (const [nodeHost, node] of nodes) {
-      if (!node.reachable || !supportsRequest(node, analysis)) continue
+      if (!node.reachable || excludedHosts?.has(nodeHost) || !supportsRequest(node, analysis)) continue
       if (alias === 'auto-local' && node.cloud) continue
       if (!this.load.canAcceptRequest(nodeHost)) continue
 
       for (const [modelName, modelInfo] of node.models) {
         if (disabledModelsStore.isDisabled(nodeHost, modelName)) continue
         const { profile: caps } = modelInfo
-        if (decisionOnly) {
-          if (!caps.supportsDecision) continue
-          // Skip decision models whose learned criteria cap can't fit this
-          // request (e.g. nimble caps at 26) — they would 400 upstream.
-          if (maxCriteria > 0 && modelInfo.systemoneMaxCriteria > 0 && maxCriteria > modelInfo.systemoneMaxCriteria) continue
-        } else if (caps.supportsDecision) {
-          continue
-        }
-        if (analysis.needsEmbeddings) {
-          if (!caps.isEmbedding) continue
-        } else {
-          // Embedding and speech-synthesis models never serve text chat.
-          if (caps.isEmbedding || caps.isSpeechSynthesis) continue
-        }
-        if (!fitsInput(caps, analysis)) continue
-        if (alias === 'auto-think' && !caps.supportsThinking) continue
+        if (!fitsVirtualInput(modelInfo, analysis, alias, decisionOnly)) continue
+        // The upstream model rejects requests above its learned criteria cap.
+        if (decisionOnly && maxCriteria > 0 && modelInfo.systemoneMaxCriteria > 0 &&
+            maxCriteria > modelInfo.systemoneMaxCriteria) continue
         const plan = this.planFor(node, modelInfo, analysis)
         if (this.tuning.adaptiveContext && caps.contextLength > 0 && plan &&
             Math.max(analysis.explicitContext ?? 0, plan.input + analysis.maxOutputTokens) > caps.contextLength) continue
-        candidates.push(this._buildCandidate(nodeHost, node, modelName, modelInfo, analysis, profile, pressure, plan))
+        candidates.push({
+          ...this._buildCandidate(nodeHost, node, modelName, modelInfo, analysis, profile, pressure, plan),
+          selectionAlias: alias,
+        })
       }
     }
 
@@ -886,11 +887,12 @@ export class RequestRouter {
       const capable = candidates.filter(({ modelInfo }) => supportsThinking(modelInfo.profile))
       if (capable.length) candidates = capable
       if (typeof requested === 'string') {
-        const matching = capable.filter(({ modelInfo: { profile } }) => {
-          const values = profile.thinking?.values
+        const matching = capable.filter(({ modelInfo }) => {
+          const values = modelInfo.profile.thinking?.values
           if (!Array.isArray(values)) return false
           // OpenAI compatibility also accepts named efforts on boolean models.
-          return values.includes(requested) || (!analysis.native && values.includes(true) && !values.some(v => typeof v === 'string'))
+          return values.includes(requested) || ((!analysis.native || !!modelInfo.upstreamId) &&
+            values.includes(true) && !values.some(v => typeof v === 'string'))
         })
         if (matching.length) candidates = matching
       }
@@ -913,6 +915,7 @@ export class RequestRouter {
     analysis: AnalysisResult,
     options: SelectionOptions = {},
     requireFit = false,
+    excludedHosts?: ReadonlySet<string>,
   ): RoutingCandidate[] | null {
     const nodes = this.discovery.getNodes()
     const candidates: RoutingCandidate[] = []
@@ -922,14 +925,14 @@ export class RequestRouter {
     const profile = TaskProfile.from(NEUTRAL_ANALYSIS, 'auto')
     const { decisionOnly = false } = options
     for (const [nodeHost, node] of nodes) {
-      if (!node.reachable || !supportsRequest(node, analysis)) continue
+      if (!node.reachable || excludedHosts?.has(nodeHost) || !supportsRequest(node, analysis)) continue
       if (!this.load.canAcceptRequest(nodeHost)) continue
       const modelInfo = node.models.get(model)
       if (!modelInfo) continue
       if (disabledModelsStore.isDisabled(nodeHost, model)) continue
       if (decisionOnly) {
         if (!modelInfo.profile.supportsDecision) continue
-      } else if (modelInfo.profile.supportsDecision || !this.discovery.fitsNamedInput(modelInfo, analysis, requireFit)) {
+      } else if (modelInfo.profile.supportsDecision || !this.discovery.fitsNamedInput(modelInfo, analysis, requireFit, excludedHosts)) {
         continue
       }
       const request = analysis.effort || this.tuning.adaptiveContext || this.tuning.predictiveRouting ? analysis : NEUTRAL_ANALYSIS

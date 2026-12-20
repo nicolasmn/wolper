@@ -74,11 +74,18 @@ describe('Route history lifecycle — finishRequest on early exit', () => {
       { name: 'chat', path: '/v1/chat/completions', body: { model: 'ghost:7b', messages: [{ role: 'user', content: 'hi' }] } },
       { name: 'embeddings', path: '/v1/embeddings', body: { model: 'ghost-embed:latest', input: 'hello' } },
       { name: 'responses', path: '/v1/responses', body: { model: 'ghost:7b', input: 'hi' } },
-    ])('$name: entry is finished with status=failed after 404', async ({ path, body }) => {
+    ])('$name: entry is finished with status=failed after 404', async ({ name, path, body }) => {
       const server = await listen(makeApp(makeDiscovery(BASE_NODES), loadManager, history))
       try {
         const res = await post(server, path, body)
         expect(res.status).toBe(404)
+        if (name === 'chat') {
+          expect(res.data).toEqual({
+            error: { code: 'model_not_found', type: 'invalid_request_error', message: 'Model not found' },
+          })
+        } else {
+          expect(res.data).toEqual({ error: expect.any(String) })
+        }
         const entry = lastEntry()
         expect(entry).toBeDefined()
         expect(entry.status).toBe('failed')
