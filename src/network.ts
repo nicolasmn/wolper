@@ -1,4 +1,5 @@
 import { request } from 'undici'
+import type { IncomingHttpHeaders } from 'node:http'
 import { networkInterfaces } from 'node:os'
 import { createConnection } from 'node:net'
 import { createLogger } from './logger.js'
@@ -20,6 +21,21 @@ export function getSelfAddresses(): Set<string> {
 }
 
 const scanLogger = createLogger('scanner')
+
+// Older routers only recognize the second header. Emit both and reject
+// either during discovery so mixed-version networks cannot form proxy loops.
+export const ROUTER_HEADERS = ['X-WoLper', 'X-Ollama-Router'] as const
+
+export function isRouterResponse(headers: IncomingHttpHeaders): boolean {
+  return ROUTER_HEADERS.some(name => headers?.[name.toLowerCase()] !== undefined)
+}
+
+/** Only these failures prove the server couldn't have received the prompt.
+ * A reset, body/headers timeout or unspecified timeout can follow acceptance. */
+export function failedToConnect(err: NodeJS.ErrnoException): boolean {
+  return (err.code === 'ETIMEDOUT' && err.syscall === 'connect') ||
+    ['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(err.code ?? '')
+}
 
 const OLLAMA_PORT = 11434
 const SCAN_CONCURRENCY = 30
@@ -77,8 +93,8 @@ export class NetworkScanner {
       })
       await resp.body.dump()
       if (resp.statusCode !== 200) return null
-      if (resp.headers['x-ollama-router']) {
-        scanLogger.debug({ url }, 'Skipping host — another ollama-router instance')
+      if (isRouterResponse(resp.headers)) {
+        scanLogger.debug({ url }, 'Skipping host — another WoLper instance')
         return null
       }
       return url

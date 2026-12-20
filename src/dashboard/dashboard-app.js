@@ -4,7 +4,7 @@ import { repeat } from 'lit/directives/repeat.js'
 import './components/node-card.js'
 import './components/requests.js'
 import './components/dashboard-navigation.js'
-import { readPreferences, preferencesKey } from './components/dashboard-preferences.js'
+import { readPreferences, preferencesKey, legacyPreferencesKey } from './components/dashboard-preferences.js'
 import { icon } from './components/icons.js'
 import { fmt, latCls, summarizePayload } from './components/dashboard-utils.js'
 
@@ -87,10 +87,12 @@ export class RouterDashboard extends LitElement {
       }
       this.settingsSection = openSettings ? section : null
       if (openSettings) this._visitedSettings = true
-      document.title = `Ollama Router · ${openSettings ? 'Settings' : 'Dashboard'}`
+      document.title = `WoLper · ${openSettings ? 'Settings' : 'Dashboard'}`
     }
     this._syncPreferences = event => {
-      if (event.key === preferencesKey || event.key === null) this.preferences = readPreferences()
+      if (event.key === preferencesKey || event.key === legacyPreferencesKey || event.key === null) {
+        this.preferences = readPreferences()
+      }
     }
     this.wsState = 'connecting'
     this.nodeSearch = ''
@@ -387,7 +389,7 @@ export class RouterDashboard extends LitElement {
           class="rescan-btn"
           @click=${this.onRescanClick}
           ?disabled=${scanning}
-          title="Scan the network for nodes"
+          title="Scan the network for Ollama nodes"
         >
           ${icon('rescan', 17)} ${scanning ? 'Scanning…' : 'Rescan'}
         </button>
@@ -414,7 +416,7 @@ export class RouterDashboard extends LitElement {
         <div class="topbar" id="overview">
           <div class="logo">
             <img src="/dashboard-assets/logo.svg" alt="" width="34" height="34" />
-            Ollama Router
+            WoLper
           </div>
           <dashboard-navigation
             .section=${this.settingsSection}
@@ -477,7 +479,10 @@ export class RouterDashboard extends LitElement {
               <div class="empty panel">
                 <span class="empty-icon">${icon('nodes', 26)}</span>
                 <strong>${this.payload.timestamp ? 'No nodes found' : 'Waiting for inventory'}</strong>
-                ${this.payload.timestamp ? html`<p>Start Ollama on your network, then rescan to discover nodes.</p>` : ''}
+                ${this.payload.timestamp ? html`
+                  <p>Start Ollama on your network and select Rescan.</p>
+                  <p>For OpenAI-compatible servers, set <code>OPENAI_NODES</code> and restart WoLper.</p>
+                ` : ''}
               </div>` : query ? html`
                 <div class="empty panel no-results">
                   <strong>No matching nodes or models</strong>

@@ -271,7 +271,7 @@ describe('concrete model wake fallback', () => {
       json: jest.fn(),
     }
     const selection = selectCandidatesOrHandleError({
-      requestId: 'offline', reqBody, taskType: 'systemone', res: res as unknown as Response,
+      requestId: 'offline', endpoint: '/v1/systemone', reqBody, taskType: 'systemone', res: res as unknown as Response,
       requestHistoryManager: history,
       selectFn: (body) => router.selectForSystemone(body),
       selectionErrorMessage: 'Systemone model selection error',

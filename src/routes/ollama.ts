@@ -5,42 +5,40 @@
 // /api/pull, /api/delete, /api/copy, /api/create, /api/push: proxied to a single reachable node.
 import { request, type Dispatcher } from 'undici'
 import { pipeline } from 'node:stream/promises'
+import { StringDecoder } from 'node:string_decoder'
 import pino from 'pino'
 import type { Application, Request, Response } from 'express'
-import { VIRTUAL_MODELS, type RequestRouter } from '../request-router.js'
+import { VIRTUAL_MODELS } from '../request-router.js'
+import type { RouteDeps } from '../app.js'
+import { createLogger } from '../logger.js'
 import type { DiscoveryManager } from '../discovery-manager.js'
-import { resolveModelName, type ModelInfo } from '../models.js'
-import { inferenceTimeout, readJsonBody } from './request-helpers.js'
+import { isLocalOllama, isReachableOllama, resolveModelName } from '../models.js'
+import { isRouterResponse } from '../network.js'
+import { aggregateModels, disabledModelsStore } from '../routing-state.js'
+import {
+  inferenceTimeout,
+  InvalidJsonBody,
+  isAbortError,
+  makeRequestId,
+  readJsonBody,
+  selectCandidatesOrHandleError,
+  tryCandidatesWithRetry,
+  type RouterError,
+} from './request-helpers.js'
 
 const logger = pino()
-
-function aggregateModels(
-  discoveryManager: DiscoveryManager,
-): Map<string, { modelInfo: ModelInfo; nodeHost: string }> {
-  const deduped = new Map<string, { modelInfo: ModelInfo; nodeHost: string }>()
-  for (const [nodeHost, node] of discoveryManager.getNodes()) {
-    // Include offline (sleeping) nodes — their known models are still
-    // theoretically available and get woken via WoL before routing.
-    for (const [name, modelInfo] of node.models) {
-      const existing = deduped.get(name)
-      if (!existing || modelInfo.lastSeen > existing.modelInfo.lastSeen) {
-        deduped.set(name, { modelInfo, nodeHost })
-      }
-    }
-  }
-  return deduped
-}
+const embeddingLogger = createLogger('embeddings')
 
 export function setupOllamaRoutes(
   app: Application,
   discoveryManager: DiscoveryManager,
-  requestRouter?: RequestRouter,
+  embeddingDeps?: Omit<RouteDeps, 'discoveryManager'>,
 ): void {
   app.get('/api/tags', (_req, res) => {
     const models: unknown[] = []
     const now = new Date().toISOString()
 
-    for (const [name, { modelInfo }] of aggregateModels(discoveryManager)) {
+    for (const [name, { modelInfo, capabilities }] of aggregateModels(discoveryManager.getNodes().values())) {
       const modifiedAt = modelInfo.lastSeen
         ? new Date(modelInfo.lastSeen).toISOString()
         : now
@@ -58,8 +56,8 @@ export function setupOllamaRoutes(
             ? `${modelInfo.profile.parameters.toFixed(1)}B`
             : '',
           quantization_level: '',
-          format: 'gguf',
-          capabilities: modelInfo.profile.capabilityList,
+          format: modelInfo.upstreamId ? '' : 'gguf',
+          capabilities: [...capabilities],
         },
       })
     }
@@ -124,17 +122,22 @@ export function setupOllamaRoutes(
       })
     }
 
-    const allModels = aggregateModels(discoveryManager)
-    const resolvedName = resolveModelName(name, allModels.keys())
+    const allModels = aggregateModels(discoveryManager.getNodes().values())
+    const resolvedName = discoveryManager.isKnownOpenAIModel(name) ? name : resolveModelName(name, allModels.keys())
     const entry = allModels.get(resolvedName)
     if (!entry) {
       return res.status(404).json({ error: `model '${name}' not found` })
     }
 
+    if (body.verbose === true) {
+      const details = await showVerboseModel(discoveryManager, resolvedName)
+      if (details) return res.json(details)
+    }
+
     const { profile, family } = entry.modelInfo
 
     // Build capabilities: Ollama convention is "completion" for all non-embedding models
-    const capSet = new Set(profile.capabilities)
+    const capSet = entry.capabilities
     if (!profile.isEmbedding && !capSet.has('completion')) {
       capSet.add('completion')
     }
@@ -147,9 +150,9 @@ export function setupOllamaRoutes(
         modelInfo[`${profile.architecture}.embedding_length`] =
           profile.embeddingDim
       }
-      if (profile.contextLength > 0) {
+      if (entry.contextLength > 0) {
         modelInfo[`${profile.architecture}.context_length`] =
-          profile.contextLength
+          entry.contextLength
       }
     }
     if (profile.parameters > 0) {
@@ -168,7 +171,7 @@ export function setupOllamaRoutes(
       template: '',
       details: {
         parent_model: '',
-        format: 'gguf',
+        format: entry.modelInfo.upstreamId ? '' : 'gguf',
         family: family ?? '',
         families: family ? [family] : [],
         parameter_size: parameterSize,
@@ -181,13 +184,20 @@ export function setupOllamaRoutes(
   })
 
   app.get('/api/ps', async (_req, res) => {
-    const reachableNodes = [...discoveryManager.getNodes().entries()]
-      .filter(([, node]) => node.reachable)
-      .map(([nodeHost]) => nodeHost)
+    const reachableNodes = [...discoveryManager.getNodes().values()].filter(node => node.reachable)
 
     const results = await Promise.allSettled(
-      reachableNodes.map(async (nodeHost) => {
-        const resp = await request(`${nodeHost}/api/ps`, {
+      reachableNodes.map(async node => {
+        if (node.provider === 'openai') {
+          // Chat catalogs can report residency without an Ollama digest,
+          // lease or running context. Match the zero values of /api/ps.
+          return node.loaded?.models.map(m => ({
+            name: m.name, model: m.name, size: m.size, size_vram: m.sizeVram,
+            digest: '', expires_at: '0001-01-01T00:00:00Z', context_length: m.contextLength ?? 0,
+            details: { parent_model: '', format: '', family: '', families: [], parameter_size: '', quantization_level: '' },
+          })) ?? []
+        }
+        const resp = await request(`${node.host}/api/ps`, {
           headersTimeout: 5000,
           bodyTimeout: 5000,
         })
@@ -217,7 +227,7 @@ export function setupOllamaRoutes(
 
   app.get('/api/version', async (_req, res) => {
     for (const [nodeHost, node] of discoveryManager.getNodes()) {
-      if (!node.reachable) continue
+      if (!isReachableOllama(node)) continue
       try {
         const resp = await request(`${nodeHost}/api/version`, {
           headersTimeout: 3000,
@@ -235,70 +245,7 @@ export function setupOllamaRoutes(
     return res.json({ version: '0.0.0' })
   })
 
-  for (const endpoint of ['/api/embed', '/api/embeddings']) {
-    app.post(endpoint, async (req, res) => {
-      const { body } = await readJsonBody(req)
-      const modelName = body.model as string | undefined
-      if (!modelName) {
-        return res.status(400).json({ error: 'model is required' })
-      }
-
-      const abortController = new AbortController()
-      const onClientClose = () => abortController.abort()
-      res.once('close', onClientClose)
-
-      try {
-        const target = findNodeForModel(discoveryManager, modelName)
-        let nodeHost = target?.nodeHost ?? null
-        if (target) body.model = target.resolvedName
-
-        if (!nodeHost) {
-          if (requestRouter?.fallbackToAuto) {
-            const candidates = await requestRouter.selectForEmbeddings(
-              body,
-              abortController.signal,
-            )
-            const best = candidates?.[0]
-            if (best) {
-              nodeHost = best.nodeHost
-              body.model = best.modelName
-              logger.warn(
-                { requestedModel: modelName, fallbackModel: best.modelName, nodeHost },
-                `${endpoint} model not found — using fallback`,
-              )
-            }
-          }
-          if (!nodeHost) {
-            return res.status(404).json({ error: `model '${modelName}' not found` })
-          }
-        }
-
-        if (abortController.signal.aborted) {
-          return res.status(499).json({ error: 'Request cancelled' })
-        }
-
-        const resp = await request(`${nodeHost}${endpoint}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-          headersTimeout: inferenceTimeout(res),
-          bodyTimeout: inferenceTimeout(res),
-          signal: abortController.signal,
-        })
-        res.status(resp.statusCode)
-        const data = await resp.body.json()
-        return res.json(data)
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.name === 'AbortError' || abortController.signal.aborted) {
-          return res.headersSent ? undefined : res.status(499).json({ error: 'Request cancelled' })
-        }
-        logger.error({ err }, `POST ${endpoint} upstream error`)
-        return res.headersSent ? undefined : res.status(503).json({ error: 'Upstream error' })
-      } finally {
-        res.off('close', onClientClose)
-      }
-    })
-  }
+  if (embeddingDeps) setupNativeEmbeddings(app, { discoveryManager, ...embeddingDeps })
 
   for (const endpoint of ['/api/pull', '/api/push', '/api/create']) {
     app.post(endpoint, (req, res) => proxyModelRequest(req, res, discoveryManager, endpoint, inferenceTimeout(res)))
@@ -348,27 +295,96 @@ function virtualCapabilities(name: string): string[] {
     : ['completion', 'tools']
 }
 
-function firstReachableNode(discoveryManager: DiscoveryManager): string | null {
-  for (const [nodeHost, node] of discoveryManager.getNodes()) {
-    if (node.reachable) return nodeHost
+async function showVerboseModel(discoveryManager: DiscoveryManager, name: string) {
+  const signal = AbortSignal.timeout(5000)
+  for (const [host, node] of discoveryManager.getNodes()) {
+    const model = node.models.get(name)
+    if (!isReachableOllama(node) || node.discoveryRejected || !model || model.upstreamId ||
+        disabledModelsStore.isDisabled(host, name)) continue
+    const apiKey = node.cloud && host === discoveryManager.getCloudInfo().cloudUrl
+      ? discoveryManager.getCloudApiKey(host) : ''
+    try {
+      const resp = await request(`${host}/api/show`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+        body: JSON.stringify({ model: name, verbose: true }),
+        maxRedirections: 0,
+        signal,
+      })
+      if (resp.statusCode !== 200 || isRouterResponse(resp.headers)) {
+        await resp.body.dump()
+        continue
+      }
+      const data = await resp.body.json()
+      if (data && typeof data === 'object' && !Array.isArray(data) && !('error' in data)) return data
+    } catch {
+      if (signal.aborted) break
+    }
   }
   return null
 }
 
-function findNodeForModel(
-  discoveryManager: DiscoveryManager,
-  modelName: string,
-): { nodeHost: string; resolvedName: string } | null {
-  const knownNames = new Set<string>()
-  for (const [, node] of discoveryManager.getNodes()) {
-    for (const name of node.models.keys()) knownNames.add(name)
-  }
-  const resolvedName = resolveModelName(modelName, knownNames)
+function firstReachableNode(discoveryManager: DiscoveryManager): string | null {
   for (const [nodeHost, node] of discoveryManager.getNodes()) {
-    if (!node.reachable) continue
-    if (node.models.has(resolvedName)) return { nodeHost, resolvedName }
+    if (isReachableOllama(node)) return nodeHost
   }
   return null
+}
+
+function setupNativeEmbeddings(app: Application, deps: RouteDeps): void {
+  const { requestRouter, requestHistoryManager: history } = deps
+  for (const endpoint of ['/api/embed', '/api/embeddings']) {
+    app.post(endpoint, async (req, res) => {
+      const requestId = makeRequestId()
+      const controller = new AbortController()
+      const { signal } = controller
+      const onClose = () => { if (!res.writableFinished) controller.abort() }
+      res.once('close', onClose)
+
+      try {
+        const { body, raw } = await readJsonBody(req, { strict: true })
+        if (typeof body.model !== 'string' || !body.model) {
+          res.status(400).json({ error: 'model is required' })
+          return
+        }
+
+        const analysis = { ...requestRouter.analyzeRequest(body, 'embeddings'), native: true }
+        history.startRequest({ requestId, endpointType: 'embeddings', reqBody: body, analysis })
+        history.registerAbortController(requestId, controller)
+        const candidates = await selectCandidatesOrHandleError({
+          requestId, endpoint, reqBody: body, taskType: 'embeddings', res,
+          requestHistoryManager: history, logger: embeddingLogger,
+          selectionErrorMessage: 'Embedding model selection failed', signal,
+          selectFn: body => requestRouter.selectForEmbeddings(body, signal, undefined, analysis),
+        })
+        if (!candidates) return
+        history.recordSelection(requestId, candidates)
+        const handled = await tryCandidatesWithRetry({
+          ...deps, requestId, endpoint, res, candidates, signal, analysis, reqBody: body, rawBody: raw,
+          tokensFromResult: () => 0,
+          successLog: 'Embeddings successful',
+          failureLog: 'Embedding dispatch failed, trying next replica',
+        })
+        if (!handled && !res.destroyed) res.status(503).json({ error: 'Upstream error' })
+      } catch (error) {
+        if (signal.aborted || isAbortError(error as RouterError)) {
+          history.finishRequest(requestId, { status: 'aborted', responseStatus: 0, error: 'Request aborted' })
+        } else if (error instanceof InvalidJsonBody) {
+          res.status(400).json({ error: error.message })
+        } else {
+          history.finishRequest(requestId, { status: 'failed', responseStatus: 503, error: 'Upstream error' })
+          embeddingLogger.error({ requestId, endpoint, err: error }, 'Embedding request failed')
+          if (!res.headersSent) res.status(503).json({ error: 'Upstream error' })
+        }
+      } finally {
+        res.off('close', onClose)
+        history.unregisterAbortController(requestId)
+        if (signal.aborted && !res.destroyed && !res.headersSent) {
+          res.status(499).json({ error: 'Request cancelled' })
+        }
+      }
+    })
+  }
 }
 
 async function proxyModelRequest(
@@ -378,26 +394,84 @@ async function proxyModelRequest(
   endpoint: string,
   timeout: number,
 ): Promise<void> {
-  const { body } = await readJsonBody(req)
-  const host = firstReachableNode(discoveryManager)
-  if (!host) {
-    res.status(503).json({ error: 'No reachable nodes' })
-    return
-  }
+  const controller = new AbortController()
+  const onClose = () => { if (!res.writableFinished) controller.abort() }
+  res.once('close', onClose)
   try {
+    const { body } = await readJsonBody(req, { strict: true })
+    const host = firstReachableNode(discoveryManager)
+    if (!host) {
+      res.status(503).json({ error: 'No reachable nodes' })
+      return
+    }
     const upstream = await request(`${host}${endpoint}`, {
       method: req.method as Dispatcher.HttpMethod,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       headersTimeout: timeout,
       bodyTimeout: timeout,
+      signal: controller.signal,
     })
     res.status(upstream.statusCode)
     const contentType = upstream.headers['content-type']
     if (contentType) res.setHeader('content-type', contentType)
-    await pipeline(upstream.body, res)
+    const node = discoveryManager.getNodes().get(host)
+    if (node && isLocalOllama(node) && endpoint !== '/api/push' &&
+        upstream.statusCode >= 200 && upstream.statusCode < 300 && !isRouterResponse(upstream.headers)) {
+      const progress = endpoint === '/api/pull' || endpoint === '/api/create'
+      await pipeline(upstream.body, chunks => refreshAfterMutation(chunks, progress, async () => {
+        try {
+          await discoveryManager.refreshModelCatalog(host)
+        } catch (err) {
+          logger.warn({ err, host }, 'Model catalog refresh failed')
+        }
+      }), res)
+    } else {
+      await pipeline(upstream.body, res)
+    }
   } catch (err) {
-    logger.error({ err }, `${req.method} ${endpoint} upstream error`)
-    if (!res.headersSent) res.status(503).json({ error: 'Upstream error' })
+    if (err instanceof InvalidJsonBody) {
+      res.status(400).json({ error: err.message })
+      return
+    }
+    if (!controller.signal.aborted) logger.error({ err }, `${req.method} ${endpoint} upstream error`)
+    if (!res.headersSent && !res.destroyed) res.status(503).json({ error: 'Upstream error' })
+  } finally {
+    res.off('close', onClose)
   }
+}
+
+/** Forward progress as it arrives, then refresh before completing the response. */
+async function* refreshAfterMutation(
+  chunks: AsyncIterable<Buffer>,
+  progress: boolean,
+  refresh: () => Promise<void>,
+) {
+  const decoder = new StringDecoder()
+  let pending = ''
+  let valid = true
+  let success = !progress
+  const inspectLine = (line: string) => {
+    if (!line.trim()) return
+    try {
+      const event = JSON.parse(line)
+      if (!event || typeof event !== 'object' || Array.isArray(event) || 'error' in event) valid = false
+      else if (progress) success = event.status === 'success'
+    } catch {
+      valid = false
+    }
+  }
+  for await (const chunk of chunks) {
+    if (valid) {
+      const lines = (pending + decoder.write(chunk)).split('\n')
+      pending = lines.pop()!
+      for (const line of lines) inspectLine(line)
+      // Progress records are small. Stop inspecting oversized responses but
+      // keep forwarding them verbatim.
+      if (pending.length > 64 * 1024) valid = false
+    }
+    yield chunk
+  }
+  if (valid) inspectLine(pending + decoder.end())
+  if (valid && success) await refresh()
 }

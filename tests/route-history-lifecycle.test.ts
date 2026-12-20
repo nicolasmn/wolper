@@ -74,11 +74,18 @@ describe('Route history lifecycle — finishRequest on early exit', () => {
       { name: 'chat', path: '/v1/chat/completions', body: { model: 'ghost:7b', messages: [{ role: 'user', content: 'hi' }] } },
       { name: 'embeddings', path: '/v1/embeddings', body: { model: 'ghost-embed:latest', input: 'hello' } },
       { name: 'responses', path: '/v1/responses', body: { model: 'ghost:7b', input: 'hi' } },
-    ])('$name: entry is finished with status=failed after 404', async ({ path, body }) => {
+    ])('$name: entry is finished with status=failed after 404', async ({ name, path, body }) => {
       const server = await listen(makeApp(makeDiscovery(BASE_NODES), loadManager, history))
       try {
         const res = await post(server, path, body)
         expect(res.status).toBe(404)
+        if (name === 'chat') {
+          expect(res.data).toEqual({
+            error: { code: 'model_not_found', type: 'invalid_request_error', message: 'Model not found' },
+          })
+        } else {
+          expect(res.data).toEqual({ error: expect.any(String) })
+        }
         const entry = lastEntry()
         expect(entry).toBeDefined()
         expect(entry.status).toBe('failed')
@@ -477,7 +484,7 @@ describe('audio routes — history, capture, and auto-fast routing', () => {
   const previousCaptureDir = process.env.AUDIO_CAPTURE_DIR
   let captureDir: string
   beforeAll(async () => {
-    captureDir = await mkdtemp(join(tmpdir(), 'ollama-router-audio-'))
+    captureDir = await mkdtemp(join(tmpdir(), 'wolper-audio-'))
     process.env.AUDIO_CAPTURE_DIR = captureDir
     upstreamServer = http.createServer(async (req, res) => {
       if (req.method === 'POST' && req.url === '/v1/audio/speech') {
@@ -500,7 +507,7 @@ describe('audio routes — history, capture, and auto-fast routing', () => {
 
     discovery = makeDiscovery({
       [upstreamBase]: {
-        [SPEECH_MODEL]: { capabilities: new Set(['speech']), parameters: 2, contextLength: 8192 },
+        [SPEECH_MODEL]: { capabilities: new Set(['speech', 'audio']), parameters: 2, contextLength: 8192 },
       },
     })
     const lm = new LoadManager({ maxConcurrentPerNode: 3 })
@@ -584,7 +591,9 @@ describe('audio routes — history, capture, and auto-fast routing', () => {
     try {
       const res = await postJson(base, '/v1/audio/speech', { model: 'auto-fast', input: 'hi' })
       expect(res.status).toBe(503)
-      expect(await res.json()).toEqual({ error: 'no audio-capable model available' })
+      expect(await res.json()).toEqual({
+        error: { message: 'no audio-capable model available', type: 'api_error', param: 'model', code: 'model_unavailable' },
+      })
       const entry = emptyHistory.getRecentRequests()[0]
       expect(entry!.status).toBe('failed')
       expect(entry!.responseStatus).toBe(503)

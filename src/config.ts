@@ -1,8 +1,23 @@
 // config.ts
 import 'dotenv/config'
 
+export const OPENAI_CHAT_CAPABILITIES = ['tools', 'vision', 'thinking', 'audio', 'audio-output'] as const
+
+export type OpenAINodeConfig = string | {
+  url: string
+  apiKeyEnv?: string
+  mac?: string
+  /** Public model name -> exact upstream ID. Omit to use discovered chat IDs. */
+  models?: Record<string, string | {
+    id: string
+    capabilities?: Array<(typeof OPENAI_CHAT_CAPABILITIES)[number]>
+    contextLength?: number
+  }>
+}
+
 export interface Config {
   OLLAMA_NODES: string[]
+  OPENAI_NODES: OpenAINodeConfig[]
   DISCOVERY_INTERVAL: number
   MAX_CONCURRENT_PER_NODE: number
   PORT: number | string
@@ -27,6 +42,22 @@ export interface Config {
 
 export const OLLAMA_NODES: string[] =
   process.env.OLLAMA_NODES?.split(',').filter(Boolean) ?? []
+
+export function parseOpenAINodes(raw?: string): OpenAINodeConfig[] {
+  const value = raw?.trim()
+  if (!value) return []
+  if (!value.startsWith('[') && !value.startsWith('{')) {
+    return value.split(',').map(url => url.trim()).filter(Boolean)
+  }
+  // Do not surface JSON parse errors containing arbitrary configuration text.
+  try {
+    const nodes = JSON.parse(value)
+    if (Array.isArray(nodes)) return nodes
+  } catch { /* use the same diagnostic for all malformed configurations */ }
+  throw new Error('OPENAI_NODES must be a comma-separated URL list or a JSON array')
+}
+
+export const OPENAI_NODES = parseOpenAINodes(process.env.OPENAI_NODES)
 
 const BYTES_PER_GB = 1024 ** 3
 
@@ -94,7 +125,7 @@ export const PORT: number | string = process.env.PORT || 8000
 export const AUTO_DISCOVER: boolean =
   process.env.AUTO_DISCOVER !== undefined
     ? process.env.AUTO_DISCOVER === 'true'
-    : OLLAMA_NODES.length === 0
+    : OLLAMA_NODES.length === 0 && OPENAI_NODES.length === 0
 
 export const NETWORK_SCAN_INTERVAL: number = Number.parseInt(
   process.env.NETWORK_SCAN_INTERVAL || '60000',
@@ -143,14 +174,13 @@ export const ROUTER_FALLBACK_TO_AUTO: boolean =
 
 /**
  * Directory where captured audio payloads for dashboard playback are stored,
- * keyed by requestId. Production: /var/lib/ollama-router (see scripts/service.js);
- * dev: the repo ./data dir. Override with AUDIO_CAPTURE_DIR.
+ * keyed by requestId. Existing systemd installations keep their production
+ * data directory. AUDIO_CAPTURE_DIR takes priority in every environment.
  */
 export function resolveAudioCaptureDir(): string {
-  return (
-    process.env.AUDIO_CAPTURE_DIR ||
-    (process.env.NODE_ENV === 'production' ? '/var/lib/ollama-router' : './data')
-  )
+  if (process.env.AUDIO_CAPTURE_DIR) return process.env.AUDIO_CAPTURE_DIR
+  if (process.env.NODE_ENV !== 'production') return './data'
+  return process.env.WOLPER_DATA_DIR || '/var/lib/wolper'
 }
 
 /**

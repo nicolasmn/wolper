@@ -1,16 +1,18 @@
-// discovery-manager.ts - Discovers, probes, and tracks Ollama nodes
+// discovery-manager.ts - Discovers, probes, and tracks inference nodes
 import {
-  NodeInfo, ModelInfo, ModelProfile, effectiveLoadedLimit, observeLoadedSnapshot, resolveNodeMemory,
+  NodeInfo, ModelInfo, ModelProfile, VIRTUAL_MODELS, effectiveLoadedLimit, isLocalOllama, observeLoadedSnapshot, resolveNodeMemory,
   type LoadedModel, type MemorySource, type ThinkingMetadata,
 } from './models.js'
-import { resolveNodeMemoryBytes, type NodeMemoryEntry } from './config.js'
+import { resolveNodeMemoryBytes, type NodeMemoryEntry, type OpenAINodeConfig } from './config.js'
 import type { RouterSettings } from './router-settings.js'
-import { DEFAULT_KEEP_ALIVE_MS, estimateFootprint } from './routing-score.js'
+import { DEFAULT_KEEP_ALIVE_MS, estimateFootprint, fitsAdaptiveContext, fitsVirtualInput, namedInputFit } from './routing-score.js'
 import { ema, observeWorkload, type InferencePlan, type PromptUsage } from './inference-plan.js'
 import { createLogger } from './logger.js'
 import { MetricsStore, type PersistedModelMetrics } from './metrics-store.js'
-import { NetworkScanner, getSelfAddresses, arpLookup, sendWakeOnLan, extractIp } from './network.js'
+import { NetworkScanner, getSelfAddresses, arpLookup, sendWakeOnLan, extractIp, isRouterResponse, failedToConnect } from './network.js'
 import type { AnalysisResult } from './request-analyzer.js'
+import { OPENAI_WAKE_TIMEOUT_MS, resolveOpenAINode, restoreWakeAliases, supportsRequest, updateOpenAICatalog } from './openai-node.js'
+import { disabledModelsStore } from './routing-state.js'
 
 const logger = createLogger('discovery')
 
@@ -18,8 +20,14 @@ const PROBE_FAILURE_THRESHOLD = 2
 const PROBE_HEADERS_TIMEOUT = 15_000
 const PROBE_BODY_TIMEOUT = 15_000
 const MODEL_SHOW_BODY_TIMEOUT = 20_000
-/** Interval (ms) to ping a woken node to prevent macOS from re-sleeping it. */
+/** Best-effort HTTP keep-alive while a woken service is busy. */
 const KEEP_ALIVE_INTERVAL_MS = 25_000
+
+interface RequestWakeOptions {
+  decisionOnly?: boolean
+  excludedHosts?: ReadonlySet<string>
+  adaptiveContext?: boolean
+}
 
 export interface ScanStatus {
   inProgress: boolean
@@ -30,6 +38,7 @@ export interface ScanStatus {
 
 export interface DiscoveryConfig {
   ollamaNodes?: string[]
+  openaiNodes?: OpenAINodeConfig[]
   discoveryInterval?: number
   autoDiscover?: boolean
   networkScanInterval?: number
@@ -44,6 +53,13 @@ export interface DiscoveryConfig {
 const DEFAULT_PROBE_INTERVAL = 30_000
 const DEFAULT_SCAN_INTERVAL = 60_000
 export const DEFAULT_SCAN_INTERVAL_ACTIVE = 30 * 60_000
+
+interface OpenAIWake {
+  /** Startup responses can temporarily omit models known before sleep. */
+  models: ReadonlyMap<string, ModelInfo>
+  /** One alias can have concurrent waiters with different input requirements. */
+  pending: Map<string, Set<AnalysisResult>>
+}
 
 export class DiscoveryManager {
   inventory: Map<string, NodeInfo>
@@ -61,19 +77,26 @@ export class DiscoveryManager {
   private _pendingMetrics: Map<string, Map<string, PersistedModelMetrics>> | null
   private cloudUrl: string
   private cloudApiKey: string
+  readonly #openaiNodes = new Map<string, ReturnType<typeof resolveOpenAINode>>()
   private nodeMemory: NodeMemoryEntry[]
   readonly cloudModels: string[]
   autoDiscover: boolean
   /** LAN/WLAN addresses of this machine, resolved once at startup. */
   private readonly selfAddresses: Set<string>
-  /** Per-node WoL cooldown timestamps (ms). */
+  /** Per-MAC WoL cooldown timestamps (ms). Multiple services can share a host. */
   private _wolCooldowns: Map<string, number>
   /** Active wake-probe timers — cleared when node comes online or times out. */
   private _wakeProbes: Map<string, NodeJS.Timeout>
+  /** A service may respond to /v1/models before the requested model is ready. */
+  readonly #openaiWakes = new Map<string, OpenAIWake>()
   /** Active keep-alive timers — cleared on shutdown. */
   private _keepAliveTimers: Map<string, NodeJS.Timeout>
   /** Consecutive probe failure counts — resets on success. */
   private _probeFailures: Map<string, number>
+  readonly #nodeProbes = new Map<string, Promise<void>>()
+  readonly #ollamaCatalogRevisions = new WeakMap<NodeInfo, number>()
+  /** null marks a profile that still needs a successful /api/show. */
+  readonly #ollamaProfileVersions = new WeakMap<ModelInfo, string | null>()
 
   constructor(config: DiscoveryConfig = {}) {
     this.inventory = new Map()
@@ -106,6 +129,15 @@ export class DiscoveryManager {
     for (const host of config.ollamaNodes ?? []) {
       const normalized = host.startsWith('http') ? host : `http://${host}`
       this.inventory.set(normalized, new NodeInfo(normalized))
+    }
+    for (const value of config.openaiNodes ?? []) {
+      const config = resolveOpenAINode(value)
+      const { host } = config
+      if (this.inventory.has(host) || host === this.cloudUrl) throw new Error('Duplicate inference node URL')
+      const node = new NodeInfo(host, false, 'openai')
+      node.mac = config.mac ?? null
+      this.inventory.set(host, node)
+      this.#openaiNodes.set(host, config)
     }
   }
 
@@ -159,6 +191,7 @@ export class DiscoveryManager {
       newModels.map(async (modelName) => {
         const profile = await this._fetchCloudProfile(modelName)
         const modelInfo = new ModelInfo(modelName, profile.architecture || '', 0, profile)
+        modelInfo.capabilitiesDeclared = profile.capabilities.size > 0
         modelInfo.lastSeen = Date.now()
         node.models.set(modelName, modelInfo)
         logger.debug({ modelName, supportsTools: profile.supportsTools, supportsThinking: profile.supportsThinking }, 'Cloud model profile fetched')
@@ -192,6 +225,12 @@ export class DiscoveryManager {
     return this.inventory.get(nodeHost)?.cloud ? this.cloudApiKey : ''
   }
 
+  getNodeApiKey(host: string): string {
+    return this.inventory.get(host)?.provider === 'openai'
+      ? this.#openaiNodes.get(host)?.apiKey ?? ''
+      : this.getCloudApiKey(host)
+  }
+
   getCloudInfo(): { configured: boolean; cloudUrl: string; cloudApiKey: string; models: string[] } {
     return {
       configured: !!(this.cloudUrl && this.cloudApiKey),
@@ -206,6 +245,13 @@ export class DiscoveryManager {
   }
 
   getNodes(): Map<string, NodeInfo> { return this.inventory }
+
+  /** A cached selection or queued retry must still refer to the same live model. */
+  isModelAvailable(host: string, model: ModelInfo): boolean {
+    const node = this.inventory.get(host)
+    return !!node?.reachable && !node.discoveryRejected && node.models.get(model.name) === model &&
+      !disabledModelsStore.isDisabled(host, model.name)
+  }
 
   getReachableNodeCount(): number {
     let count = 0
@@ -248,7 +294,7 @@ export class DiscoveryManager {
     const modelInfo = (d.model_info ?? {}) as Record<string, unknown>
     const paramCount = modelInfo['general.parameter_count'] as number | undefined
     const parameters = paramCount ? paramCount / 1e9 : 0
-    let contextLength = 4096
+    let contextLength: number | undefined
     for (const [key, val] of Object.entries(modelInfo)) {
       if (key.endsWith('.context_length') && typeof val === 'number') { contextLength = val; break }
     }
@@ -277,6 +323,10 @@ export class DiscoveryManager {
     const node = this.inventory.get(nodeHost)
     if (!node || !node.reachable || node.cloud) return
     node.reachable = false
+    if (node.provider === 'openai') {
+      node.loaded = null
+      restoreWakeAliases(node, this.#openaiNodes.get(nodeHost)?.models)
+    }
     node.failures++
     node.lastFailure = Date.now()
     node.memory.lastSnapshot = null
@@ -313,7 +363,7 @@ export class DiscoveryManager {
   private _applyLoadedMacs(macs: Map<string, string>): void {
     for (const [host, mac] of macs) {
       const node = this.inventory.get(host)
-      if (node) node.mac = mac
+      if (node && !node.mac) node.mac = mac
     }
   }
 
@@ -338,8 +388,18 @@ export class DiscoveryManager {
       this._applyLoadedMacs(nodeMacs)
       for (const [host, learned] of nodeMemory) {
         const node = this.inventory.get(host)
-        if (node) Object.assign(node.memory, learned)
+        if (node && isLocalOllama(node)) Object.assign(node.memory, learned)
       }
+    }
+
+    // Explicit mappings with a MAC address can wake a machine even on first
+    // startup. Only a successful probe can make these hints routable.
+    for (const [host, config] of this.#openaiNodes) {
+      const node = this.inventory.get(host)!
+      const saved = Array.from(this._pendingMetrics?.get(host)?.values() ?? [], m => m.openai)
+      updateOpenAICatalog(node, { data: saved }, config)
+      restoreWakeAliases(node, config.models)
+      for (const model of node.models.values()) model.lastSeen = 0
     }
 
     await this.registerCloudNode()
@@ -365,7 +425,7 @@ export class DiscoveryManager {
       if (!node) continue
       for (const [name, m] of modelMetrics) {
         const model = node.models.get(name)
-        if (!model) continue
+        if (!model || model.upstreamId !== m.openai?.id) continue
         model.workloads = m.workloads
         model.recentTps = m.recentTps
         model.recentTtft = m.recentTtft ?? 0
@@ -387,6 +447,8 @@ export class DiscoveryManager {
 
   removeNode(host: string): boolean {
     if (!this.inventory.has(host)) return false
+    this._stopWakeProbe(host)
+    this._stopKeepAlive(host)
     this.inventory.delete(host)
     logger.info({ host }, 'Node manually removed from inventory')
     this.persistMetrics()
@@ -442,6 +504,7 @@ export class DiscoveryManager {
     if (this.scanTimer) { clearTimeout(this.scanTimer); this.scanTimer = null }
     for (const timer of this._wakeProbes.values()) clearInterval(timer)
     this._wakeProbes.clear()
+    this.#openaiWakes.clear()
     for (const timer of this._keepAliveTimers.values()) clearInterval(timer)
     this._keepAliveTimers.clear()
   }
@@ -481,32 +544,92 @@ export class DiscoveryManager {
     if (!options.skipPersist) this.persistMetrics()
   }
 
-  private async _probeNode(host: string): Promise<void> {
+  /** Refresh the local Ollama node that accepted a model mutation. */
+  async refreshModelCatalog(host: string): Promise<void> {
+    const node = this.inventory.get(host)
+    if (!node || !isLocalOllama(node)) return
+
+    // Supersede probes that started before the mutation. Ollama can resolve
+    // aliases and shorten catalog names, so revalidate this node's profiles.
+    this.#ollamaCatalogRevisions.set(node, (this.#ollamaCatalogRevisions.get(node) ?? 0) + 1)
+    for (const model of node.models.values()) {
+      node.models.set(model.name, this._unverifiedOllamaModel(model.name, model))
+    }
+    await this.#nodeProbes.get(host)
+    if (this.inventory.get(host) !== node || !node.reachable || node.discoveryRejected) return
+    await this._probeNode(host)
+    this.inventoryUpdateHandler?.(this.inventory)
+    this.persistMetrics()
+  }
+
+  private _probeNode(host: string): Promise<void> {
+    const pending = this.#nodeProbes.get(host)
+    if (pending) return pending
+    const probe = this._probeNodeOnce(host).finally(() => this.#nodeProbes.delete(host))
+    this.#nodeProbes.set(host, probe)
+    return probe
+  }
+
+  private async _probeNodeOnce(host: string): Promise<void> {
     const node = this.inventory.get(host)
     if (!node) return
+    const openai = node.provider === 'openai'
+    const revision = this.#ollamaCatalogRevisions.get(node)
+    const catalogChanged = () => this.#ollamaCatalogRevisions.get(node) !== revision
+    let answered = false
     try {
       const { request } = await import('undici')
-      const tagsResp = await request(`${host}/api/tags`, {
+      const path = openai ? '/v1/models' : '/api/tags'
+      const apiKey = this.getNodeApiKey(host)
+      const tagsResp = await request(host + path, {
+        headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
         headersTimeout: PROBE_HEADERS_TIMEOUT,
         bodyTimeout: PROBE_BODY_TIMEOUT,
       })
-      if (tagsResp.statusCode !== 200) {
-        this._recordProbeFailure(host, `HTTP ${tagsResp.statusCode}`)
+      answered = true
+      if (catalogChanged()) {
         await tagsResp.body.dump()
         return
       }
-      const tagsData = (await tagsResp.body.json()) as { models?: Array<Record<string, unknown>> }
-      const apiModels = tagsData.models ?? []
+      if (isRouterResponse(tagsResp.headers)) {
+        node.discoveryRejected = 'router'
+        this._stopWakeProbe(host)
+        this.markNodeUnreachable(host)
+        await tagsResp.body.dump()
+        return
+      }
+      if (tagsResp.statusCode !== 200) {
+        // A bad key cannot recover by polling every three seconds. Regular
+        // discovery will retry it, while other replicas can still wake.
+        if (openai && [401, 403].includes(tagsResp.statusCode)) this._stopWakeProbe(host)
+        await tagsResp.body.dump()
+        throw new Error(`Invalid node response (HTTP ${tagsResp.statusCode})`)
+      }
+      const tagsData = await tagsResp.body.json()
+      if (catalogChanged()) return
+      if (openai) {
+        updateOpenAICatalog(node, tagsData, this.#openaiNodes.get(host)!)
+      } else if (node.discoveryRejected === 'router') {
+        // A proxy can return an HTTP 200 error document during recovery.
+        const models = (tagsData as { models?: unknown } | null)?.models
+        if (!Array.isArray(models) || models.some(model => typeof model?.name !== 'string' || !model.name)) {
+          throw new Error('Invalid /api/tags response')
+        }
+      }
 
       this._probeFailures.delete(host)
+      node.discoveryRejected = null
       node.reachable = true
       node.lastSeen = Date.now()
       node.failures = 0
 
+      if (!openai) await this._updateOllamaCatalog(node, tagsData, request)
+      if (catalogChanged()) return
+
       // Learn MAC via ARP while the node is known to be up
       try {
         const ip = extractIp(host)
-        const mac = await arpLookup(ip)
+        const mac = this.#openaiNodes.get(host)?.mac ?? await arpLookup(ip)
         if (mac && mac !== node.mac) {
           node.mac = mac
           logger.debug({ host, mac }, 'Learned MAC address via ARP')
@@ -515,55 +638,90 @@ export class DiscoveryManager {
         // ARP lookup failure is non-fatal
       }
 
-      const seenNames = new Set<string>()
-      const newModelNames: string[] = []
-      for (const raw of apiModels) {
-        const name = raw.name as string
-        seenNames.add(name)
-        if (!node.models.has(name)) {
-          const details = (raw.details ?? {}) as Record<string, unknown>
-          node.models.set(name, new ModelInfo(
-            name,
-            (details.family as string) ?? '',
-            (raw.size as number) ?? 0,
-            new ModelProfile(),
-          ))
-          newModelNames.push(name)
-        }
-        node.models.get(name)!.lastSeen = Date.now()
-      }
-      if (newModelNames.length > 0) {
-        await Promise.allSettled(newModelNames.map(async (name) => {
-          try {
-            const showResp = await request(`${host}/api/show`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name }),
-              headersTimeout: PROBE_HEADERS_TIMEOUT,
-              bodyTimeout: MODEL_SHOW_BODY_TIMEOUT,
-            })
-            if (showResp.statusCode === 200) {
-              const showData = await showResp.body.json()
-              const profile = this.buildModelProfile(showData)
-              const model = node.models.get(name)
-              if (model) {
-                model.profile = profile
-                if (!model.family && profile.architecture) model.family = profile.architecture
-              }
-            } else {
-              await showResp.body.dump()
-            }
-          } catch { /* keep default profile */ }
-        }))
-      }
-      for (const name of node.models.keys()) {
-        if (!seenNames.has(name)) node.models.delete(name)
-      }
-      await this.refreshLoadedModels(host)
+      if (!openai && !catalogChanged()) await this.refreshLoadedModels(host)
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown probe failure'
+      if (catalogChanged()) return
+      if (node.discoveryRejected !== 'router') {
+        node.discoveryRejected = openai && answered ? 'service' : null
+      }
+      if (node.discoveryRejected) this.markNodeUnreachable(host)
+      const message = openai && err instanceof SyntaxError ? 'Invalid /v1/models JSON' :
+        err instanceof Error ? err.message : 'Unknown probe failure'
       this._recordProbeFailure(host, message)
     }
+  }
+
+  private _unverifiedOllamaModel(name: string, previous?: ModelInfo): ModelInfo {
+    // Existing audio candidates recheck locality at dispatch, even if they
+    // were selected before the catalog changed. Unknown locality is unsafe.
+    const profile = new ModelProfile({ isRemote: true })
+    const model = Object.assign(new ModelInfo(name, '', 0, profile), previous, {
+      family: '', profile, capabilitiesDeclared: undefined,
+    })
+    this.#ollamaProfileVersions.set(model, null)
+    return model
+  }
+
+  private async _updateOllamaCatalog(
+    node: NodeInfo, tagsData: unknown, request: typeof import('undici').request,
+  ): Promise<void> {
+    const apiModels = (tagsData as { models?: Array<Record<string, unknown>> }).models ?? []
+    const seenNames = new Set<string>()
+    const pending: Array<{ model: ModelInfo; version: string; remote: boolean }> = []
+    for (const raw of apiModels) {
+      const name = raw.name as string
+      if (seenNames.has(name)) continue
+      seenNames.add(name)
+      const modifiedAt = typeof raw.modified_at === 'string' ? raw.modified_at : ''
+      const digest = typeof raw.digest === 'string' ? raw.digest : ''
+      const remote = !!(raw.remote_host || raw.remote_model)
+      const version = JSON.stringify([digest || modifiedAt, remote])
+      let model = node.models.get(name)
+      const verifiedVersion = model && this.#ollamaProfileVersions.get(model)
+      if (!model || (verifiedVersion !== null && verifiedVersion !== version)) {
+        model = this._unverifiedOllamaModel(name, model)
+        node.models.set(name, model)
+      }
+      if (verifiedVersion !== version) pending.push({ model, version, remote })
+      const details = raw.details as { family?: unknown } | undefined
+      if (typeof details?.family === 'string' && details.family) model.family = details.family
+      if (typeof raw.size === 'number') model.size = raw.size
+      model.lastSeen = Date.now()
+      // Ollama uses the modification time for its OpenAI model catalog.
+      const modified = Date.parse(modifiedAt)
+      model.created = modified >= 0 ? Math.floor(modified / 1000) : undefined
+    }
+    for (const name of node.models.keys()) {
+      if (!seenNames.has(name)) node.models.delete(name)
+    }
+
+    await Promise.allSettled(pending.map(async ({ model, version, remote }) => {
+      try {
+        const showResp = await request(`${node.host}/api/show`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: model.name }),
+          headersTimeout: PROBE_HEADERS_TIMEOUT,
+          bodyTimeout: MODEL_SHOW_BODY_TIMEOUT,
+        })
+        if (showResp.statusCode !== 200 || isRouterResponse(showResp.headers)) {
+          await showResp.body.dump()
+          return
+        }
+        const data = await showResp.body.json()
+        if (node.models.get(model.name) !== model || !data || typeof data !== 'object' ||
+            Array.isArray(data) || 'error' in data) return
+        const profile = this.buildModelProfile(data)
+        if (remote) profile.isRemote = true
+        const verified = Object.assign(new ModelInfo(model.name, model.family, model.size, profile), model, {
+          profile,
+          family: model.family || profile.architecture,
+          capabilitiesDeclared: 'capabilities' in data && Array.isArray(data.capabilities),
+        })
+        this.#ollamaProfileVersions.set(verified, version)
+        node.models.set(model.name, verified)
+      } catch { /* retry verification on the next probe */ }
+    }))
   }
 
   /**
@@ -573,7 +731,7 @@ export class DiscoveryManager {
    */
   async refreshLoadedModels(host: string, signal?: AbortSignal): Promise<void> {
     const node = this.inventory.get(host)
-    if (!node?.reachable || node.cloud) return
+    if (!node?.reachable || !isLocalOllama(node)) return
     try {
       const { request } = await import('undici')
       const psResp = await request(`${host}/api/ps`, {
@@ -619,14 +777,14 @@ export class DiscoveryManager {
   /** Memory Ollama can use for models on a node: the configured value, else what /api/ps snapshots revealed. */
   getNodeMemory(host: string): { bytes: number | null; source: MemorySource | null } {
     const node = this.inventory.get(host)
-    if (!node || node.cloud) return { bytes: null, source: null }
+    if (!node || !isLocalOllama(node)) return { bytes: null, source: null }
     return resolveNodeMemory(node.memory, resolveNodeMemoryBytes(this.nodeMemory, host))
   }
 
   /** Effective Ollama loaded-model limit of a node, or null for cloud / unknown nodes. */
   getNodeLoadedLimit(host: string): number | null {
     const node = this.inventory.get(host)
-    return !node || node.cloud ? null : effectiveLoadedLimit(node.memory)
+    return node && isLocalOllama(node) ? effectiveLoadedLimit(node.memory) : null
   }
 
   /**
@@ -641,7 +799,7 @@ export class DiscoveryManager {
     if (!node || !model) return
     model.lastRoutedAt = now
     const loaded = node.loaded
-    if (!loaded || node.cloud || model.profile.isRemote) return
+    if (!loaded || !isLocalOllama(node) || model.profile.isRemote) return
 
     // Keep the last confirmed snapshot intact for eviction learning. A
     // redispatch reserves one slot, including just before or after expiry.
@@ -665,48 +823,85 @@ export class DiscoveryManager {
     }
   }
 
-  /**
-   * Check whether any offline node could serve the given model/analysis,
-   * and trigger WoL for matching nodes with a known MAC.
-   * Returns true if at least one WoL packet was sent.
-   */
-  tryWakeNodesForRequest(model: string, analysis: AnalysisResult, options: { decisionOnly?: boolean } = {}): boolean {
-    const isVirtual = ['auto', 'auto-fast', 'auto-think', 'auto-local'].includes(model)
+  isOpenAIWakePending(model: string): boolean {
+    for (const wake of this.#openaiWakes.values()) if (wake.pending.has(model)) return true
+    return false
+  }
+
+  isChatWakePending(model: string, analysis: AnalysisResult, adaptiveContext = false): boolean {
+    if (this.isOpenAIWakePending(model)) return true
+    for (const host of this._wakeProbes.keys()) {
+      const node = this.inventory.get(host)
+      if (node && isLocalOllama(node) && this._offlineNodeCouldServe(node, model, analysis, { adaptiveContext })) return true
+    }
+    return false
+  }
+
+  /** A known but unloaded alias must not fall through to an unrelated auto model. */
+  isKnownOpenAIModel(name: string): boolean {
+    if (this.isOpenAIWakePending(name)) return true
+    for (const [host, config] of this.#openaiNodes) {
+      if (this.inventory.has(host) && config.knownNames.has(name)) return true
+    }
+    return false
+  }
+
+  /** Prefer matching replicas, including sleeping ones that can be woken. */
+  hasFittingReplica(name: string, analysis: AnalysisResult, excludedHosts?: ReadonlySet<string>): boolean {
+    for (const node of this.inventory.values()) {
+      if (node.discoveryRejected || excludedHosts?.has(node.host) || !supportsRequest(node, analysis) ||
+          disabledModelsStore.isDisabled(node.host, name)) continue
+      const wakeMac = this._requestWakeMac(node)
+      if (!node.reachable && !wakeMac) continue
+      const current = node.models.get(name)
+      if (current && namedInputFit(current, analysis) === 'match') return true
+      const waking = wakeMac ? this.#openaiWakes.get(node.host)?.models.get(name) : undefined
+      if (waking && namedInputFit(waking, analysis) === 'match') return true
+    }
+    return false
+  }
+
+  fitsNamedInput(model: ModelInfo, analysis: AnalysisResult, requireFit = false, excludedHosts?: ReadonlySet<string>): boolean {
+    const fit = namedInputFit(model, analysis)
+    return fit === 'match' || (fit === 'fallback' && !requireFit && !this.hasFittingReplica(model.name, analysis, excludedHosts))
+  }
+
+  private _requestWakeMac(node: NodeInfo): string | undefined {
+    if (node.cloud || node.discoveryRejected || !node.mac || this._isLocalhost(node.host)) return
+    return node.mac
+  }
+
+  /** Start or join an existing wake for eligible offline nodes. */
+  tryWakeNodesForRequest(model: string, analysis: AnalysisResult, options: RequestWakeOptions = {}): boolean {
     let triggered = false
     for (const [host, node] of this.inventory) {
-      if (node.reachable) continue
-      if (node.cloud) continue
-      if (this._isLocalhost(host)) continue
-      if (!node.mac) continue
-      if (!this._offlineNodeCouldServe(node, model, analysis, isVirtual, options.decisionOnly ?? false)) continue
-      this._triggerWol(host, node.mac)
+      if (options.excludedHosts?.has(host)) continue
+      const mac = this._requestWakeMac(node)
+      if (!mac || !supportsRequest(node, analysis)) continue
+      const wake = this.#openaiWakes.get(host)
+      if (node.reachable && !wake) continue
+      if (!this._offlineNodeCouldServe(node, model, analysis, options, wake?.models)) continue
+      if (node.provider === 'openai') {
+        const pending = wake?.pending ?? new Map<string, Set<AnalysisResult>>()
+        const requests = pending.get(model) ?? new Set<AnalysisResult>()
+        requests.add(analysis)
+        pending.set(model, requests)
+        if (!wake) this.#openaiWakes.set(host, { models: new Map(node.models), pending })
+      }
+      if (!wake) this._triggerWol(host, mac)
       triggered = true
     }
     return triggered
   }
 
-  /**
-   * Check whether any offline node hosts a model with the given audio
-   * capability, and trigger WoL for matching nodes with a known MAC. Mirrors
-   * tryWakeNodesForRequest for /v1/audio/* routing. Returns true if at least
-   * one WoL packet was sent.
-   */
-  tryWakeNodesForAudio(capability: 'audio' | 'speech'): boolean {
+  /** Wake offline local Ollama nodes that satisfy the audio route's model and load filters. */
+  tryWakeNodesForAudio(isEligible: (node: NodeInfo) => boolean): boolean {
     let triggered = false
     for (const [host, node] of this.inventory) {
-      if (node.reachable) continue
-      if (node.cloud) continue
-      if (this._isLocalhost(host)) continue
-      if (!node.mac) continue
-      const hasCapable = [...node.models.values()].some((m) => {
-        const caps = m.profile.capabilities ?? new Set<string>()
-        // Speech-capable models also serve audio-input tasks (transcription,
-        // translation) — mirror _modelHasCapability in request-router.ts.
-        if (capability === 'audio') return caps.has('audio') || caps.has('speech')
-        return caps.has('speech')
-      })
-      if (!hasCapable) continue
-      this._triggerWol(host, node.mac)
+      if (node.reachable || !isLocalOllama(node)) continue
+      const mac = this._requestWakeMac(node)
+      if (!mac || !isEligible(node)) continue
+      this._triggerWol(host, mac)
       triggered = true
     }
     return triggered
@@ -716,75 +911,113 @@ export class DiscoveryManager {
     node: NodeInfo,
     model: string,
     analysis: AnalysisResult,
-    isVirtual: boolean,
-    decisionOnly: boolean,
+    { decisionOnly = false, excludedHosts, adaptiveContext }: RequestWakeOptions = {},
+    models: ReadonlyMap<string, ModelInfo> = node.models,
   ): boolean {
-    if (node.models.size === 0) return false
-    if (!isVirtual) {
-      const modelInfo = node.models.get(model)
-      return !!modelInfo && modelInfo.profile.supportsDecision === decisionOnly
+    if (models.size === 0) return false
+    if (!VIRTUAL_MODELS.has(model)) {
+      if (disabledModelsStore.isDisabled(node.host, model)) return false
+      const modelInfo = models.get(model)
+      return !!modelInfo && modelInfo.profile.supportsDecision === decisionOnly &&
+        (decisionOnly || this.fitsNamedInput(modelInfo, analysis, false, excludedHosts))
     }
 
-    for (const modelInfo of node.models.values()) {
-      const { profile } = modelInfo
-      if (profile.supportsDecision !== decisionOnly) continue
-      if (analysis.needsEmbeddings && !profile.isEmbedding) continue
-      if (!analysis.needsEmbeddings && (profile.isEmbedding || profile.isSpeechSynthesis)) continue
-      if (analysis.needsTools && !profile.supportsTools) continue
-      if (analysis.needsVision && !profile.supportsVision) continue
-      if (analysis.needsAudio && !profile.supportsAudio) continue
-      if (model === 'auto-think' && !profile.supportsThinking) continue
-      return true
+    for (const modelInfo of models.values()) {
+      if (disabledModelsStore.isDisabled(node.host, modelInfo.name)) continue
+      if (fitsVirtualInput(modelInfo, analysis, model, decisionOnly) &&
+          (!adaptiveContext || fitsAdaptiveContext(modelInfo, analysis))) return true
     }
     return false
   }
 
   private _triggerWol(nodeHost: string, mac: string): void {
+    this.wakeNode(nodeHost).catch((err: Error) => {
+      logger.warn({ nodeHost, mac, err: err.message }, 'WoL send failed')
+    })
+  }
+
+  /** Manual and request-driven wake share the physical cooldown and readiness probes. */
+  async wakeNode(nodeHost: string): Promise<void> {
+    const node = this.inventory.get(nodeHost)
+    if (!node?.mac || node.reachable || node.discoveryRejected || node.cloud) return
+    const mac = node.mac
     const COOLDOWN_MS = 60_000
-    const last = this._wolCooldowns.get(nodeHost) ?? 0
-    if (Date.now() - last < COOLDOWN_MS) {
+    const key = mac.toLowerCase()
+    // Share the magic packet, but poll readiness for each service separately.
+    this._startWakeProbe(nodeHost)
+    const last = this._wolCooldowns.get(key)
+    if (last !== undefined && Date.now() - last < COOLDOWN_MS) {
       logger.debug({ nodeHost }, 'WoL skipped — cooldown active')
       return
     }
-    this._wolCooldowns.set(nodeHost, Date.now())
+    this._wolCooldowns.set(key, Date.now())
     logger.info({ nodeHost, mac }, 'Sending Wake-on-LAN packet')
-    sendWakeOnLan(mac).catch((err: Error) => {
-      logger.warn({ nodeHost, err: err.message }, 'WoL send failed')
-    })
-    this._startWakeProbe(nodeHost)
+    try {
+      await sendWakeOnLan(mac)
+    } catch (err) {
+      this._wolCooldowns.delete(key)
+      throw err
+    }
+  }
+
+  private _stopWakeProbe(host: string): void {
+    clearInterval(this._wakeProbes.get(host))
+    this._wakeProbes.delete(host)
+    this.#openaiWakes.delete(host)
   }
 
   private _startWakeProbe(nodeHost: string): void {
     if (this._wakeProbes.has(nodeHost)) return
+    this._stopKeepAlive(nodeHost)
     const started = Date.now()
-    const MAX_PROBE_MS = 120_000
+    const timeout = this.inventory.get(nodeHost)?.provider === 'openai' ? OPENAI_WAKE_TIMEOUT_MS : 120_000
     const INTERVAL_MS = 3_000
+    let probing = false
     const timer = setInterval(async () => {
-      if (Date.now() - started > MAX_PROBE_MS) {
-        clearInterval(timer)
-        this._wakeProbes.delete(nodeHost)
-        logger.warn({ nodeHost }, 'Wake probe timed out — node did not respond')
+      if (Date.now() - started >= timeout) {
+        this._stopWakeProbe(nodeHost)
+        // The rapid polls kept the service awake while other models loaded.
+        // A request already running there still needs regular keep-alives.
+        const node = this.inventory.get(nodeHost)
+        if (node?.reachable && node.activeRequests > 0) this._startKeepAlive(nodeHost)
+        logger.warn({ nodeHost }, 'Wake probe timed out before the service and model were ready')
         return
       }
+      if (probing) return
+      probing = true
       try {
         await this._probeNode(nodeHost)
         const node = this.inventory.get(nodeHost)
-        if (node?.reachable) {
-          clearInterval(timer)
-          this._wakeProbes.delete(nodeHost)
+        if (node?.reachable && this._wakeProbes.get(nodeHost) === timer) {
+          const targets = this.#openaiWakes.get(nodeHost)?.pending
+          if (targets) {
+            for (const [model, pending] of targets) {
+              for (const analysis of pending) {
+                if (this._offlineNodeCouldServe(node, model, analysis)) pending.delete(analysis)
+              }
+              if (!pending.size) targets.delete(model)
+            }
+            if (targets.size) return
+          }
+          this._stopWakeProbe(nodeHost)
           logger.info({ nodeHost }, 'Node came back online after WoL — starting keep-alive')
           this.inventoryUpdateHandler?.(this.inventory)
           this._startKeepAlive(nodeHost)
         }
       } catch {
         // keep polling
-      }
+      } finally { probing = false }
     }, INTERVAL_MS)
     this._wakeProbes.set(nodeHost, timer)
   }
 
+  private _stopKeepAlive(host: string): void {
+    clearInterval(this._keepAliveTimers.get(host))
+    this._keepAliveTimers.delete(host)
+  }
+
   /**
-   * Keeps a woken node from re-sleeping by sending an HTTP ping every
+   * Sends a best-effort HTTP keep-alive to a woken node every
    * KEEP_ALIVE_INTERVAL_MS while the node is reachable and has active requests.
    * Self-terminates when the node goes idle or offline.
    * Timer is tracked in _keepAliveTimers so stopPeriodicProbe() can clear it.
@@ -794,8 +1027,7 @@ export class DiscoveryManager {
     const timer = setInterval(async () => {
       const node = this.inventory.get(nodeHost)
       if (!node?.reachable || node.activeRequests === 0) {
-        clearInterval(timer)
-        this._keepAliveTimers.delete(nodeHost)
+        this._stopKeepAlive(nodeHost)
         logger.debug({ nodeHost }, 'Keep-alive stopped — node idle or offline')
         return
       }
@@ -886,12 +1118,9 @@ export class DiscoveryManager {
     const model = node?.models.get(modelName)
     if (model) model.failures++
     const isNetworkError =
-      err?.code === 'ECONNREFUSED' ||
+      failedToConnect(err) ||
       err?.code === 'ECONNRESET' ||
       err?.code === 'ETIMEDOUT' ||
-      // undici throws ConnectTimeoutError when a node stops responding mid-TCP
-      // (asleep laptop) — same meaning as ETIMEDOUT for reachability purposes.
-      err?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
       err?.code === 'UND_ERR_BODY_TIMEOUT' ||
       err?.code === 'UND_ERR_HEADERS_TIMEOUT'
     if (isNetworkError) this.markNodeUnreachable(nodeHost)

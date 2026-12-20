@@ -2,6 +2,8 @@
 
 import type { Workloads } from './inference-plan.js'
 
+export const VIRTUAL_MODELS = new Set(['auto', 'auto-fast', 'auto-think', 'auto-local'])
+
 /** Upstream Ollama /api/show reasoning-effort metadata, passed through verbatim. */
 export interface ThinkingMetadata {
   values: Array<string | boolean>
@@ -28,6 +30,8 @@ export class ModelProfile {
   capabilities: Set<string>
   parameters: number
   contextLength: number
+  /** The fallback used for scoring is not an advertised prompt limit. */
+  readonly contextLengthKnown: boolean
   supportsTools: boolean
   supportsVision: boolean
   supportsAudio: boolean
@@ -43,6 +47,7 @@ export class ModelProfile {
     this.capabilities = data.capabilities ?? new Set()
     this.parameters = data.parameters ?? 0
     this.contextLength = data.contextLength ?? 4096
+    this.contextLengthKnown = (data.contextLength ?? 0) > 0
     this.supportsTools = data.supportsTools ?? false
     this.supportsVision = data.supportsVision ?? false
     this.supportsAudio = data.supportsAudio ?? false
@@ -69,6 +74,7 @@ export class ModelProfile {
   get capabilityList(): string[] {
     const caps = [...this.capabilities]
     if (this.supportsVision && !caps.includes('vision')) caps.push('vision')
+    if (this.supportsAudio && !caps.includes('audio')) caps.push('audio')
     if (this.supportsTools && !caps.includes('tools')) caps.push('tools')
     if (this.supportsThinking && !caps.includes('thinking')) caps.push('thinking')
     if (this.isEmbedding && !caps.includes('embedding')) caps.push('embedding')
@@ -95,7 +101,7 @@ export interface ModelInfoJSON {
   lastRoutedAt?: number
 }
 
-/** A model currently resident in a node's memory, as reported by GET /api/ps. */
+/** A resident model reported by Ollama or a server with residency metadata. */
 export interface LoadedModel {
   name: string
   digest?: string
@@ -109,7 +115,7 @@ export interface LoadedModel {
   expiresAt: number
 }
 
-/** Snapshot of a node's loaded models from the latest successful /api/ps poll. */
+/** Snapshot of a node's loaded models from the latest successful poll. */
 export interface LoadedState {
   models: LoadedModel[]
   /** Epoch ms of the poll that produced this snapshot. */
@@ -131,6 +137,14 @@ export interface NodeMemoryLearning {
 }
 
 export class ModelInfo {
+  /** OpenAI model ID on the wire, which can differ from this model's public name. */
+  upstreamId?: string
+  /** Missing capability metadata differs from an explicit text-only list. */
+  capabilitiesDeclared?: boolean
+  /** Observed OpenAI extension for returning assistant reasoning on tool follow-ups. */
+  returnsReasoningContent?: boolean
+  owner?: string
+  created?: number
   workloads?: Workloads
   recentTps = 0
   /** Time to first token and load duration in ms; zero until measured. */
@@ -152,6 +166,7 @@ export class ModelInfo {
 
 export interface NodeInfoJSON {
   host: string
+  provider?: NodeInfo['provider']
   reachable: boolean
   lastSeen: number
   failures: number
@@ -164,6 +179,8 @@ export interface NodeInfoJSON {
 
 export class NodeInfo {
   reachable = false
+  /** A router stays excluded until valid discovery. A service may later go to sleep. */
+  discoveryRejected: 'router' | 'service' | null = null
   lastSeen = 0
   failures = 0
   lastFailure = 0
@@ -173,12 +190,22 @@ export class NodeInfo {
   loaded: LoadedState | null = null
   memory: NodeMemoryLearning = { fitBytes: 0, noFitBytes: 0, maxLoaded: 0, maxSeenLoaded: 0, lastSnapshot: null }
 
-  constructor(public host: string, public cloud = false) {}
+  constructor(public host: string, public cloud = false, public provider: 'ollama' | 'openai' = 'ollama') {}
+}
+
+/** Only local Ollama runners expose memory observations and runner controls. */
+export function isLocalOllama(node: { cloud: boolean; provider?: NodeInfo['provider'] }): boolean {
+  return !node.cloud && node.provider !== 'openai'
+}
+
+/** Ollama-only endpoints can also be supported by a configured cloud node. */
+export function isReachableOllama(node: NodeInfo): boolean {
+  return node.reachable && node.provider !== 'openai'
 }
 
 export function resolveModelName(requested: string, knownNames: Iterable<string>): string {
   const known = new Set(knownNames)
-  if (known.has(requested) || requested.includes(':')) return requested
+  if (known.has(requested) || requested.lastIndexOf(':') > requested.lastIndexOf('/')) return requested
   if (known.has(`${requested}:latest`)) return `${requested}:latest`
   for (const name of known) if (name.startsWith(`${requested}:`)) return name
   return requested

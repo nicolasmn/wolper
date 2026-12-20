@@ -9,7 +9,7 @@ import type { DiscoveryManager } from '../src/discovery-manager.js'
 import { LoadManager } from '../src/routing-state.js'
 import type { RequestHistoryManager } from '../src/request-history.js'
 import { setupOllamaRoutes } from '../src/routes/ollama.js'
-import { ModelInfo, ModelProfile, type NodeInfo, type ThinkingMetadata } from '../src/models.js'
+import { ModelInfo, ModelProfile, type ThinkingMetadata } from '../src/models.js'
 
 function createLoadManager() {
   return {
@@ -33,7 +33,7 @@ function createDiscoveryManager(nodeHost: string, modelName: string) {
     updateModelMetrics: jest.fn(),
     recordModelFailure: jest.fn(),
     noteModelDispatched: jest.fn(),
-    getCloudApiKey: jest.fn().mockReturnValue(null),
+    getNodeApiKey: jest.fn().mockReturnValue(null),
   } as unknown as DiscoveryManager
 }
 
@@ -64,7 +64,9 @@ async function startInference(upstreamBase: string, model: string, selector: 'se
   app.use(express.json())
   const router = {
     analyzeRequest: jest.fn(() => ({ endpointType: selector === 'selectForChat' ? 'chat' : 'responses' })),
-    [selector]: jest.fn(() => [{ nodeHost: upstreamBase, modelName: model }]),
+    [selector]: jest.fn(() => [{
+      nodeHost: upstreamBase, modelName: model, modelInfo: new ModelInfo(model, 'test', 0, new ModelProfile()),
+    }]),
   } as unknown as RequestRouter
   createRoutes(app, createDiscoveryManager(upstreamBase, model), createLoadManager(), router, history)
   routerServer = http.createServer(app)
@@ -113,6 +115,11 @@ describe('native pass-through routes', () => {
   ] as const)('forwards the upstream %s %s response with status %i', async (method, path, status, body, reply) => {
     let forwarded: unknown
     upstreamServer = await listen(async (req, res) => {
+      if (req.url === '/api/tags' || req.url === '/api/ps') {
+        res.setHeader('content-type', 'application/json')
+        res.end('{"models":[]}')
+        return
+      }
       forwarded = { method: req.method, path: req.url, body: await readJson(req) }
       res.statusCode = status
       if (reply) res.setHeader('content-type', 'application/json')
@@ -292,7 +299,7 @@ describe('native pass-through routes', () => {
     const response = await postJson(routerBase, '/v1/responses', { model: 'auto', previous_response_id: 'resp_prev', input: 'hi' })
     const json = await response.json()
     expect(response.status).toBe(400)
-    expect(json.param).toBe('previous_response_id')
+    expect(json.error.param).toBe('previous_response_id')
     expect(upstreamCalls).toBe(0)
   })
 })
@@ -521,26 +528,12 @@ function discoveryForShow(
       ),
     )
   }
-  const node = {
-    host: 'http://127.0.0.1:1234',
-    reachable,
-    lastSeen: Date.now(),
-    failures: 0,
-    lastFailure: 0,
-    activeRequests: 0,
-    models,
-    cloud: false,
-    mac: null,
-  } as unknown as NodeInfo
-  return {
-    getNodes: () => new Map([['http://127.0.0.1:1234', node]]),
-    getCloudInfo: () => ({
-      configured: cloudConfigured,
-      cloudUrl: cloudConfigured ? 'https://ollama.com' : '',
-      cloudApiKey: cloudConfigured ? 'test-key' : '',
-      models: [],
-    }),
-  } as unknown as DiscoveryManager
+  const host = 'http://127.0.0.1:1234'
+  const discovery = makeDiscovery({ [host]: {} }, [], {}, cloudConfigured)
+  const node = discovery.getNodes().get(host)!
+  node.reachable = reachable
+  node.models = models
+  return discovery
 }
 
 describe('Ollama model discovery endpoints (/api/tags, /api/show)', () => {

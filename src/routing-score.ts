@@ -11,10 +11,11 @@
 // (never a free full-marks default) and blended with real measurements as
 // samples accumulate.
 
-import { predictDuration, type InferencePlan } from './inference-plan.js'
+import { planInference, predictDuration, type InferencePlan } from './inference-plan.js'
 import type { AnalysisResult } from './request-analyzer.js'
-import type { LoadedModel, LoadedState, ModelInfo } from './models.js'
+import type { LoadedModel, LoadedState, ModelInfo, ModelProfile } from './models.js'
 import type { CloudUsage } from './cloud-usage.js'
+import { requestsThinking } from './reasoning.js'
 
 export type ProfileKind = 'fast' | 'chat' | 'complex' | 'reasoning'
 
@@ -262,10 +263,83 @@ export class TaskProfile {
 
 // ─── Filters (run before scoring) ───────────────────────────────────
 
-/** True when the prompt fits the model's context window at all. */
-export function fitsContext(contextLength: number, analysis: AnalysisResult): boolean {
+/** True when the prompt and any reserved output fit the context window. */
+export function fitsContext(contextLength: number, analysis: AnalysisResult, outputTokens = 0): boolean {
   if (contextLength <= 0) return true
-  return (analysis.estimatedInputTokens || 0) <= contextLength
+  return (analysis.estimatedInputTokens || 0) + outputTokens <= contextLength
+}
+
+function fitsCapabilities(profile: ModelProfile, analysis: AnalysisResult): boolean {
+  return (!analysis.needsTools || profile.supportsTools) &&
+    (!analysis.needsVision || profile.supportsVision) &&
+    (!analysis.needsAudio || profile.supportsAudio) &&
+    (!analysis.needsAudioOutput || analysis.native || profile.capabilities.has('audio-output'))
+}
+
+function canTruncateInput(model: ModelInfo, analysis: AnalysisResult): boolean {
+  // The local compaction handler owns the retry even for Ollama cloud-backed models.
+  return !!analysis.allowInputTruncation && !model.upstreamId &&
+    (analysis.endpointType === 'responses-compact' || !model.profile.isRemote)
+}
+
+/** Use the same learned input estimate and explicit budgets for live and sleeping models. */
+export function fitsAdaptiveContext(model: ModelInfo, analysis: AnalysisResult, plan?: InferencePlan): boolean {
+  const max = model.profile.contextLength
+  if (max <= 0) return true
+  const input = canTruncateInput(model, analysis) ? 0 : (plan ?? planInference(model, analysis, undefined, true, false)).input
+  return Math.max(analysis.explicitContext ?? 0, analysis.maxOutputTokens + input) <= max
+}
+
+function fitsModelContext(model: ModelInfo, analysis: AnalysisResult): boolean {
+  const { profile, upstreamId } = model
+  if (canTruncateInput(model, analysis)) return true
+  if (upstreamId && !profile.contextLengthKnown) return true
+  return fitsContext(profile.contextLength, analysis, upstreamId ? analysis.maxOutputTokens : 0)
+}
+
+export function supportsThinking(profile: ModelProfile): boolean {
+  const values = profile.thinking?.values
+  return Array.isArray(values) && values.length ? values.some(requestsThinking) : profile.supportsThinking
+}
+
+type InputFit = 'match' | 'fallback' | 'incompatible'
+
+/** Keep Ollama's default level available if no replica accepts an exact name. */
+function thinkingInputFit(model: ModelInfo, analysis: AnalysisResult): InputFit {
+  const requested = analysis.clientThinking
+  if (!requestsThinking(requested)) return 'match'
+  const { profile } = model
+  const nativeNamedLevel = analysis.native && !model.upstreamId && typeof requested === 'string'
+  const values = profile.thinking?.values
+  if (Array.isArray(values) && values.length) {
+    if (!values.some(requestsThinking)) return 'incompatible'
+    return nativeNamedLevel && !values.includes(requested) ? 'fallback' : 'match'
+  }
+  if (profile.supportsThinking) return nativeNamedLevel ? 'fallback' : 'match'
+  return model.capabilitiesDeclared ? 'incompatible' : 'fallback'
+}
+
+export function fitsVirtualInput(model: ModelInfo, analysis: AnalysisResult, alias: string, decisionOnly: boolean): boolean {
+  const { profile } = model
+  if (profile.supportsDecision !== decisionOnly) return false
+  if (analysis.needsEmbeddings ? !profile.isEmbedding : profile.isEmbedding || profile.isSpeechSynthesis) return false
+  if (analysis.needsEmbeddings && alias === 'auto-local' && profile.isRemote) return false
+  if (!fitsCapabilities(profile, analysis) || !fitsModelContext(model, analysis)) return false
+  if (alias === 'auto-think' && !supportsThinking(profile)) return false
+  return decisionOnly || thinkingInputFit(model, analysis) !== 'incompatible'
+}
+
+/** A named model may support unadvertised features. A known task or context
+ *  mismatch is conclusive even if capability metadata is missing. */
+export function namedInputFit(model: ModelInfo, analysis: AnalysisResult): InputFit {
+  const { profile } = model
+  if (analysis.needsEmbeddings) return 'match'
+  if (!profile.isChatCapable || (profile.contextLengthKnown && !fitsModelContext(model, analysis))) {
+    return 'incompatible'
+  }
+  const thinking = thinkingInputFit(model, analysis)
+  if (thinking === 'incompatible' || fitsCapabilities(profile, analysis)) return thinking
+  return model.capabilitiesDeclared ? 'incompatible' : 'fallback'
 }
 
 // ─── Signals ────────────────────────────────────────────────────────

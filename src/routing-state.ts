@@ -2,6 +2,7 @@ import { EventEmitter, once } from 'node:events'
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createLogger } from './logger.js'
+import type { ModelInfo, NodeInfo } from './models.js'
 
 const disabledLogger = createLogger('disabled-models')
 
@@ -100,6 +101,33 @@ export class DisabledModelsStore {
 }
 
 export const disabledModelsStore = new DisabledModelsStore()
+
+/** Both discovery APIs advertise the same enabled replicas. Keep sleeping
+ *  hosts visible for wake and use the latest observation for server metadata. */
+export function aggregateModels(nodes: Iterable<NodeInfo>) {
+  const catalog = new Map<string, {
+    modelInfo: ModelInfo; node: NodeInfo; capabilities: Set<string>; contextLength: number
+  }>()
+  for (const node of nodes) {
+    if (node.discoveryRejected) continue
+    for (const [name, modelInfo] of node.models) {
+      if (disabledModelsStore.isDisabled(node.host, name)) continue
+      const current = catalog.get(name)
+      const { capabilityList, contextLength } = modelInfo.profile
+      if (!current) {
+        catalog.set(name, { node, modelInfo, capabilities: new Set(capabilityList), contextLength })
+        continue
+      }
+      for (const cap of capabilityList) current.capabilities.add(cap)
+      current.contextLength = Math.max(current.contextLength, contextLength)
+      if (modelInfo.lastSeen > current.modelInfo.lastSeen) {
+        current.modelInfo = modelInfo
+        current.node = node
+      }
+    }
+  }
+  return catalog
+}
 
 const TTL_MS = 10 * 60 * 1000 // 10 minutes
 

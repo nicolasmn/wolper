@@ -3,11 +3,13 @@ import http from 'node:http'
 import { dirname, join } from 'node:path'
 import express from 'express'
 import { createLogger } from './logger.js'
+import { ROUTER_HEADERS } from './network.js'
 import { RouterSettingsStore, tuningDefaults } from './router-settings.js'
 import { DiscoveryManager, DEFAULT_SCAN_INTERVAL_ACTIVE } from './discovery-manager.js'
 import { disabledModelsStore, LoadManager } from './routing-state.js'
 import { RequestHistoryManager } from './request-history.js'
 import { RequestRouter } from './request-router.js'
+import { resolveModelName } from './models.js'
 import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { setupInferenceRoutes } from './routes/inference.js'
@@ -22,6 +24,7 @@ import {
   INFERENCE_TIMEOUT,
   ROUTER_FALLBACK_TO_AUTO,
   METRICS_FILE,
+  type OpenAINodeConfig,
 } from './config.js'
 import { cloudUsageStore } from './cloud-usage.js'
 
@@ -30,6 +33,7 @@ const logger = createLogger('app')
 
 export interface AppConfig {
   ollamaNodes: string[]
+  openaiNodes?: OpenAINodeConfig[]
   discoveryInterval: number
   maxConcurrentPerNode: number
   port: number
@@ -76,9 +80,10 @@ export const normalizeJsonContentType: express.RequestHandler = (req, _res, next
 }
 
 export async function createApp(config: AppConfig): Promise<AppResult> {
+  const configuredNodes = config.ollamaNodes.length + (config.openaiNodes?.length ?? 0)
   logger.info(
     {
-      nodeCount: config.ollamaNodes?.length,
+      nodeCount: configuredNodes,
       discoveryInterval: config.discoveryInterval,
       maxConcurrentPerNode: config.maxConcurrentPerNode,
       autoDiscover: config.autoDiscover,
@@ -90,6 +95,7 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
 
   const discoveryManager = new DiscoveryManager({
     ollamaNodes: config.ollamaNodes,
+    openaiNodes: config.openaiNodes,
     discoveryInterval: config.discoveryInterval,
     autoDiscover: config.autoDiscover,
     networkScanInterval: config.networkScanInterval,
@@ -147,7 +153,7 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
         logger.warn(
           {
             autoDiscover: config.autoDiscover,
-            configuredNodes: config.ollamaNodes.length,
+            configuredNodes,
           },
           'No reachable nodes found after discovery — will retry on next probe interval',
         )
@@ -160,7 +166,7 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
 
   const app = express()
   app.use((_req, res, next) => {
-    res.setHeader('X-Ollama-Router', '1')
+    for (const header of ROUTER_HEADERS) res.setHeader(header, '1')
     next()
   })
 
@@ -192,7 +198,7 @@ export async function createApp(config: AppConfig): Promise<AppResult> {
       store: settings,
       installation: {
         port: config.port,
-        configuredNodes: config.ollamaNodes.length,
+        configuredNodes,
         cloudConfigured: discoveryManager.getCloudInfo().configured,
       },
     },
@@ -256,7 +262,7 @@ export function createRoutes(
     res.json({ object: 'list', data: requestRouter.getModelCatalog() })
   })
   setupInferenceRoutes(app, { discoveryManager, loadManager, requestRouter, requestHistoryManager })
-  setupOllamaRoutes(app, discoveryManager, requestRouter)
+  setupOllamaRoutes(app, discoveryManager, { loadManager, requestRouter, requestHistoryManager })
   setupAudioRoutes(app, discoveryManager, loadManager, requestRouter, requestHistoryManager)
   app.use(
     '/admin',
@@ -268,6 +274,28 @@ export function createRoutes(
       settings,
     }),
   )
+
+  // Ollama names can include a namespace and a registry. Match both raw and
+  // URL-encoded slashes, after the application's other routes.
+  app.get(/^\/v1\/models\/[^/]+(?:\/[^/]+){0,2}\/?$/i, (req, res) => {
+    let name: string
+    try {
+      name = decodeURIComponent(req.path.slice('/v1/models/'.length).replace(/\/$/, ''))
+    } catch {
+      return res.status(400).json({
+        error: { message: 'invalid model name', type: 'invalid_request_error', param: null, code: null },
+      })
+    }
+    const catalog = requestRouter.getModelCatalog()
+    const resolved = discoveryManager.isKnownOpenAIModel(name)
+      ? name
+      : resolveModelName(name, catalog.map(model => model.id))
+    const model = catalog.find(entry => entry.id === resolved)
+    if (model) return res.json(model)
+    return res.status(404).json({
+      error: { message: `model '${name}' not found`, type: 'not_found_error', param: null, code: null },
+    })
+  })
 }
 
 /** @deprecated use createRoutes */

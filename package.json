@@ -1,6 +1,7 @@
 {
-  "name": "ollama-router",
+  "name": "wolper",
   "version": "1.0.0",
+  "description": "One endpoint. Smarter routing for local AI.",
   "type": "module",
   "scripts": {
     "clean": "rm -rf dist",

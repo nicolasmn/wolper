@@ -1,7 +1,7 @@
 // request-analyzer.ts - Analyzes incoming requests for capability requirements
 
 import type { Decision } from './effort-classifier.js'
-import type { Effort } from './reasoning.js'
+import { clientThinking, type Effort } from './reasoning.js'
 
 export type EndpointType =
   | 'chat'
@@ -16,7 +16,10 @@ export interface AnalysisResult {
   needsEmbeddings: boolean
   needsVision: boolean
   needsAudio: boolean
+  needsAudioOutput?: boolean
   needsTools: boolean
+  needsHostedWebSearch?: boolean
+  allowInputTruncation?: boolean
   estimatedInputTokens: number
   maxOutputTokens: number
   isStreaming: boolean
@@ -25,6 +28,7 @@ export interface AnalysisResult {
   hasCodeSignals: boolean
   messageCount: number
   native?: boolean
+  requiresOllama?: boolean
   explicitContext?: number
   contextTokens?: number
   customTemplate?: boolean
@@ -127,6 +131,20 @@ function countMatches(text: string, regex: RegExp): number {
 }
 
 type Body = Record<string, unknown>
+
+export function requestedOutputTokens(body: Body, endpointType: EndpointType): number {
+  // Ollama builds the standalone compaction summary request with its own defaults.
+  if (endpointType === 'responses-compact') return 0
+  let limit: number
+  if (endpointType === 'responses') {
+    limit = Number(body.max_output_tokens)
+  } else {
+    const completionLimit = Number(body.max_completion_tokens)
+    limit = completionLimit > 0 ? completionLimit :
+      Number(body.max_tokens ?? body.max_output_tokens ?? (body.options as Body | undefined)?.num_predict)
+  }
+  return Number.isFinite(limit) && limit > 0 ? limit : 0
+}
 
 function inputMessages(body: Body): RequestMessage[] {
   return (Array.isArray(body.messages) ? body.messages : Array.isArray(body.input) ? body.input : []) as RequestMessage[]
@@ -242,10 +260,12 @@ export class RequestAnalyzer {
    * Analyze an incoming request and determine what the model needs to support.
    * @param reqBody - request body
    * @param endpointType - endpoint category
+   * @param mode - cached rankings only need request requirements, not complexity hints
    */
   analyze(
     reqBody: Record<string, unknown>,
     endpointType: EndpointType,
+    mode: 'full' | 'requirements' = 'full',
   ): AnalysisResult {
     if (endpointType === 'embeddings') {
       return {
@@ -266,30 +286,38 @@ export class RequestAnalyzer {
 
     const messages = inputMessages(reqBody)
     const options = reqBody.options as Body | undefined
-    const limit = Number(reqBody.max_completion_tokens ?? reqBody.max_tokens ?? reqBody.max_output_tokens ?? options?.num_predict)
-    const maxOutputTokens = Number.isFinite(limit) && limit > 0 ? limit : 0
-    const effort = reqBody.think ?? reqBody.reasoning_effort ?? (reqBody.reasoning as Body)?.effort ??
-      (reqBody.output_config as Body)?.effort ?? (reqBody.thinking as Body)?.type
-    const needsTools = Array.isArray(reqBody.tools) && reqBody.tools.length > 0
+    const maxOutputTokens = requestedOutputTokens(reqBody, endpointType)
+    const tools = Array.isArray(reqBody.tools) ? reqBody.tools : []
+    const responses = endpointType === 'responses'
+    // Ollama can retry standalone compaction after dropping older assistant items.
+    const allowInputTruncation = endpointType === 'responses-compact' || (responses && reqBody.truncation === 'auto')
+    // Ollama executes this built-in tool on the Responses endpoint.
+    const isHostedSearch = (tool: unknown) => responses && (tool as Body | null)?.type === 'web_search'
+    const needsTools = tools.some(tool => !isHostedSearch(tool))
     const measured = measureInput(reqBody, messages)
     const { userText, needsAudio } = measured
     // Native generate prepends these token IDs to the rendered prompt.
     const generate = endpointType === 'generate'
     const contextTokens = generate && Array.isArray(reqBody.context) ? reqBody.context.length : 0
     const estimatedInputTokens = contextTokens + measured.estimatedInputTokens
-    const { hasCodeSignals, preferReasoning, preferFast } =
-      deriveComplexityFlags(estimatedInputTokens, userText, maxOutputTokens, messages.length)
+    const { hasCodeSignals, preferReasoning, preferFast } = mode === 'requirements'
+      ? { hasCodeSignals: false, preferReasoning: false, preferFast: false }
+      : deriveComplexityFlags(estimatedInputTokens, userText, maxOutputTokens, messages.length)
 
     return {
       endpointType,
       needsEmbeddings: false,
       needsVision: bodyHasImages(reqBody),
-      clientThinking: typeof effort === 'string' || typeof effort === 'boolean' ? effort : undefined,
+      clientThinking: clientThinking(reqBody, endpointType),
       ...(contextTokens ? { contextTokens } : {}),
       ...(generate && reqBody.template ? { customTemplate: true } : {}),
       explicitContext: options && Object.hasOwn(options, 'num_ctx') ? Number(options.num_ctx) || 0 : undefined,
       needsAudio,
+      ...(endpointType === 'chat' && Array.isArray(reqBody.modalities) && reqBody.modalities.includes('audio')
+        ? { needsAudioOutput: true } : {}),
       needsTools,
+      ...(tools.some(isHostedSearch) ? { needsHostedWebSearch: true } : {}),
+      ...(allowInputTruncation ? { allowInputTruncation: true } : {}),
       estimatedInputTokens,
       maxOutputTokens,
       isStreaming: Boolean(reqBody.stream),
