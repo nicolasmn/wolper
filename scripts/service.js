@@ -18,11 +18,24 @@ import { cac } from 'cac'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SOURCE_DIR = resolve(__dirname, '..')
 
-const APP_NAME = 'ollama-router'
-const APP_USER = 'ollama-router'
-const INSTALL_DIR = '/opt/ollama-router'
-const DATA_DIR = '/var/lib/ollama-router'
-const ENV_FILE = '/etc/ollama-router.env'
+const CLI_NAME = 'wolper'
+// Keep each existing installation together, including files retained by
+// uninstall without --purge. A registered unit takes precedence over leftovers.
+const serviceNames = [CLI_NAME, 'ollama-router']
+const registered = serviceNames.filter((name) =>
+  existsSync(`/etc/systemd/system/${name}.service`),
+)
+const installs = registered.length
+  ? registered
+  : serviceNames.filter(
+      (name) =>
+        existsSync(`/etc/${name}.env`) || existsSync(`/opt/${name}/package.json`),
+    )
+const APP_NAME = installs[0] ?? CLI_NAME
+const APP_USER = APP_NAME
+const INSTALL_DIR = `/opt/${APP_NAME}`
+const DATA_DIR = `/var/lib/${APP_NAME}`
+const ENV_FILE = `/etc/${APP_NAME}.env`
 const SERVICE_FILE = `/etc/systemd/system/${APP_NAME}.service`
 
 const STATUS_EXIT_RUNNING = 0
@@ -47,7 +60,7 @@ function readVersion() {
 
 function buildUnit() {
   return `[Unit]
-Description=Ollama Router
+Description=WoLper
 After=network-online.target
 Wants=network-online.target
 
@@ -56,6 +69,7 @@ Type=simple
 User=${APP_USER}
 Group=${APP_USER}
 WorkingDirectory=${INSTALL_DIR}
+Environment=WOLPER_DATA_DIR=${DATA_DIR}
 EnvironmentFile=${ENV_FILE}
 ExecStart=/usr/bin/env node ${INSTALL_DIR}/dist/index.js
 Restart=always
@@ -78,9 +92,11 @@ WantedBy=multi-user.target
 function buildDefaultEnv() {
   return `PORT=8000
 OLLAMA_NODES=127.0.0.1:11434
+# OPENAI_NODES=http://127.0.0.1:8888/v1
 AUTO_DISCOVER=false
 NETWORK_SCAN_INTERVAL=300000
 METRICS_FILE=${DATA_DIR}/model-metrics.json
+AUDIO_CAPTURE_DIR=${DATA_DIR}/audio-captures
 INFERENCE_TIMEOUT=0
 `
 }
@@ -109,6 +125,13 @@ function assertRoot() {
 }
 
 function assertLinuxAndSystemd() {
+  if (installs.length > 1) {
+    console.error(
+      `Found both ${installs.join(' and ')} installations. Resolve the conflict before using the service CLI.`,
+    )
+    process.exit(1)
+  }
+
   if (process.platform !== 'linux') {
     console.error('This CLI only supports Linux with systemd.')
     process.exit(1)
@@ -128,7 +151,7 @@ function assertSourceDir() {
     !existsSync(join(SOURCE_DIR, 'index.ts'))
   ) {
     console.error(
-      `Could not find a valid ollama-router source directory: ${SOURCE_DIR}`,
+      `Could not find a valid WoLper source directory: ${SOURCE_DIR}`,
     )
     process.exit(1)
   }
@@ -313,28 +336,16 @@ function uninstall({ purge = false } = {}) {
   assertLinuxAndSystemd()
   assertRoot()
 
-  try {
-    const units = execFileSync('systemctl', ['list-unit-files'], {
-      encoding: 'utf8',
-    })
-    if (units.includes(`${APP_NAME}.service`)) {
-      systemctl('disable', '--now', APP_NAME)
-    }
-  } catch {
-    /* service not registered — nothing to stop */
+  if (!installs.length) {
+    console.log('No WoLper installation found.')
+    return
   }
 
-  if (existsSync(SERVICE_FILE)) unlinkSync(SERVICE_FILE)
-
-  try {
+  if (existsSync(SERVICE_FILE)) {
+    // Never purge files if stopping the selected service failed.
+    systemctl('disable', '--now', APP_NAME)
+    unlinkSync(SERVICE_FILE)
     systemctl('daemon-reload')
-  } catch {
-    /* not critical */
-  }
-  try {
-    systemctl('reset-failed')
-  } catch {
-    /* not critical */
   }
 
   if (purge) {
@@ -365,7 +376,7 @@ function uninstall({ purge = false } = {}) {
 // ---------------------------------------------------------------------------
 // CLI dispatch
 // ---------------------------------------------------------------------------
-const cli = cac('ollama-router')
+const cli = cac(CLI_NAME)
 
 cli.version(APP_VERSION, '-v, --version')
 cli.help()

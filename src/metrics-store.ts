@@ -3,11 +3,13 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createLogger } from './logger.js'
 import type { Workloads } from './inference-plan.js'
-import type { NodeInfo } from './models.js'
+import { isLocalOllama, type NodeInfo } from './models.js'
 
 const logger = createLogger('metrics')
 
 export interface PersistedModelMetrics {
+  /** Last known chat model for waking a configured node after a router restart. */
+  openai?: { id: string; capabilities?: string[]; context_length: number; owned_by?: string }
   workloads?: Workloads
   recentTps: number
   recentTtft: number
@@ -28,7 +30,7 @@ export interface PersistedNodeMemory {
   maxSeenLoaded: number
 }
 
-type PersistableNode = Pick<NodeInfo, 'models' | 'cloud' | 'mac'> & Partial<Pick<NodeInfo, 'memory'>>
+type PersistableNode = Pick<NodeInfo, 'models' | 'cloud' | 'mac'> & Partial<Pick<NodeInfo, 'memory' | 'provider'>>
 
 interface PersistedFile {
   knownNodes: string[]
@@ -72,6 +74,7 @@ export function loadMetrics(filePath: string, cloudUrl?: string): LoadedData {
         const modelMap = new Map<string, PersistedModelMetrics>()
         for (const [name, m] of Object.entries(models)) {
           modelMap.set(name, {
+            openai: m.openai,
             workloads: m.workloads,
             recentTps: m.recentTps ?? 0,
             recentTtft: m.recentTtft ?? 0,
@@ -123,10 +126,11 @@ export function saveMetrics(
   const metricsOutput: Record<string, Record<string, PersistedModelMetrics>> = {}
   for (const [host, node] of nodes) {
     if ((node as NodeInfo).cloud) continue
-    const modelRecord: Record<string, PersistedModelMetrics> = {}
+    const modelRecord: Record<string, PersistedModelMetrics> = Object.create(null)
     for (const [name, model] of node.models) {
-      const m = model as unknown as PersistedModelMetrics
+      const m = model
       if (
+        !m.upstreamId &&
         !m.workloads &&
         (m.recentTps || 0) === 0 &&
         (m.recentTtft || 0) === 0 &&
@@ -136,11 +140,15 @@ export function saveMetrics(
         (m.measuredFootprint || 0) === 0
       ) continue
       modelRecord[name] = {
+        openai: m.upstreamId ? {
+          id: m.upstreamId, capabilities: m.capabilitiesDeclared ? m.profile.capabilityList : undefined,
+          context_length: m.profile.contextLength, owned_by: m.owner,
+        } : undefined,
         workloads: m.workloads,
         recentTps: m.recentTps,
         recentTtft: m.recentTtft ?? 0,
         recentLoadMs: m.recentLoadMs ?? 0,
-        systemoneMaxCriteria: (m as { systemoneMaxCriteria?: number }).systemoneMaxCriteria || undefined,
+        systemoneMaxCriteria: m.systemoneMaxCriteria || undefined,
         failures: m.failures,
         totalRequests: m.totalRequests ?? 0,
         lastRoutedAt: m.lastRoutedAt ?? 0,
@@ -168,7 +176,8 @@ export function saveMetrics(
 
   const output: PersistedFile = {
     knownNodes: Array.from(nodes.entries())
-      .filter(([, node]) => !(node as NodeInfo).cloud)
+      // Only Ollama nodes may be rediscovered without explicit configuration.
+      .filter(([, node]) => isLocalOllama(node))
       .map(([host]) => host),
     cloudModels,
     metrics: metricsOutput,

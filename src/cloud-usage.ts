@@ -67,7 +67,7 @@ async function resolveCookie(): Promise<string | null> {
 async function fetchSettingsHtml(cookie: string): Promise<string> {
   const resp = await request(SETTINGS_URL, {
     headers: {
-      'User-Agent': 'Mozilla/5.0 (compatible; ollama-router)',
+      'User-Agent': 'Mozilla/5.0 (compatible; wolper)',
       'Accept': 'text/html',
       'Cookie': cookie,
     },

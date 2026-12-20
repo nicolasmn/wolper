@@ -39,6 +39,10 @@ export function isNativeGeneration(endpoint: string): boolean {
   return endpoint === '/api/chat' || endpoint === '/api/generate'
 }
 
+export function openAIEffort(think: string | boolean): string {
+  return typeof think === 'string' ? think : think ? 'high' : 'none'
+}
+
 /** Apply a candidate's own settings. Never mutate the client's body across attempts. */
 export function applyControls(body: Body, endpoint: string, think?: string | boolean, numCtx?: number): Body {
   if (isNativeGeneration(endpoint)) {
@@ -46,7 +50,7 @@ export function applyControls(body: Body, endpoint: string, think?: string | boo
     return think === undefined ? body : { ...body, think }
   }
   if (think === undefined) return body
-  const effort = typeof think === 'string' ? think : think ? 'high' : 'none'
+  const effort = openAIEffort(think)
   if (endpoint === '/v1/chat/completions' || endpoint === '/v1/responses') {
     const next = { ...body }
     delete next.think

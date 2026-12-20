@@ -1,0 +1,239 @@
+import { openAIEffort } from './reasoning.js'
+import type { ModelInfo } from './models.js'
+
+/** Translate only at the provider boundary. Every attempt starts with the
+ *  original request so a fallback to Ollama retains all native options. */
+type Body = Record<string, unknown>
+
+function imageUrl(image: string): string {
+  if (/^(data:|https?:\/\/)/i.test(image)) return image
+  const type = image.startsWith('iVBOR') ? 'png' : image.startsWith('R0lGOD') ? 'gif' :
+    image.startsWith('UklGR') ? 'webp' : 'jpeg'
+  return `data:image/${type};base64,${image}`
+}
+
+function chatMessages(messages: Body[], supportsThinking: boolean): Body[] {
+  const pending: Array<{ name: unknown; id: string }> = []
+  return messages.map((message, index) => {
+    const { role, content, thinking, images, tool_calls: calls, tool_call_id: callId, tool_name: toolName } = message
+    const result: Body = { role, content: content ?? '' }
+    if (supportsThinking && role === 'assistant' && typeof thinking === 'string' && thinking) {
+      result.reasoning_content = thinking
+    }
+    if (Array.isArray(images) && images.length) {
+      result.content = [
+        ...(content ? [{ type: 'text', text: content }] : []),
+        ...images.map(image => ({ type: 'image_url', image_url: { url: imageUrl(image) } })),
+      ]
+    }
+    if (Array.isArray(calls) && calls.length) {
+      result.tool_calls = calls.map((call, n) => {
+        const { name, arguments: args } = call.function
+        const id = call.id || `call_${index}_${n}`
+        pending.push({ name, id })
+        return { id, type: 'function', function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args ?? {}) } }
+      })
+    }
+    // Older Ollama clients send only tool_name. Pair repeated calls in order.
+    if (role === 'tool') {
+      const match = pending.findIndex(call => callId ? call.id === callId : !toolName || call.name === toolName)
+      const call = match >= 0 ? pending.splice(match, 1)[0] : undefined
+      result.tool_call_id = callId || call?.id
+    }
+    return result
+  })
+}
+
+export function toChatCompletion(body: Body, endpoint: string, model: ModelInfo): Body {
+  const stream = body.stream !== false
+  const messages = endpoint === '/api/generate' ? [
+    ...(body.system ? [{ role: 'system', content: body.system }] : []),
+    { role: 'user', content: body.prompt, images: body.images },
+  ] : body.messages as Body[]
+  const supportsThinking = model.profile.supportsThinking || !!model.returnsReasoningContent
+  const result: Body = { model: body.model, messages: chatMessages(messages, supportsThinking), stream }
+  if (stream) result.stream_options = { include_usage: true }
+  if (Array.isArray(body.tools) && body.tools.length) result.tools = body.tools
+  const options = body.options as Body | undefined
+  for (const key of ['temperature', 'top_p', 'seed', 'stop', 'frequency_penalty', 'presence_penalty']) {
+    if (options?.[key] !== undefined) result[key] = options[key]
+  }
+  if (typeof options?.num_predict === 'number' && options.num_predict > 0) result.max_tokens = options.num_predict
+  if (typeof body.think === 'boolean' || typeof body.think === 'string') result.reasoning_effort = openAIEffort(body.think)
+  if (typeof body.logprobs === 'boolean') result.logprobs = body.logprobs
+  if (body.logprobs && typeof body.top_logprobs === 'number') result.top_logprobs = body.top_logprobs
+  if (body.format === 'json') result.response_format = { type: 'json_object' }
+  else if (body.format && typeof body.format === 'object') {
+    result.response_format = { type: 'json_schema', json_schema: { name: 'response', schema: body.format } }
+  }
+  return result
+}
+
+interface ToolCall {
+  index?: number
+  id?: string
+  function: { name: string; arguments: string }
+}
+
+interface Message {
+  content?: string | null
+  refusal?: string
+  reasoning?: string
+  reasoning_content?: string
+  tool_calls?: ToolCall[]
+}
+
+interface Choice {
+  index?: number
+  message?: Message
+  delta?: Message
+  finish_reason?: string | null
+  logprobs?: { content?: unknown[] | null } | null
+}
+
+interface Completion {
+  choices?: Choice[]
+  usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } }
+}
+
+function ollamaToolCall(call: ToolCall, index: number) {
+  let args: unknown
+  try {
+    args = JSON.parse(call.function.arguments || '{}')
+  } catch {
+    throw new Error('Invalid tool call arguments from chat server')
+  }
+  if (!call.function.name || !args || typeof args !== 'object' || Array.isArray(args)) {
+    throw new Error('Invalid tool call from chat server')
+  }
+  return { id: call.id, function: { index: call.index ?? index, name: call.function.name, arguments: args } }
+}
+
+export function fromChatCompletion(result: unknown, endpoint: string, model: ModelInfo): Body {
+  const response = result as Completion & Body
+  const choice = response?.choices?.[0]
+  const message = choice?.message
+  if (!message || typeof message !== 'object' || response.error) throw new Error('Invalid chat completion response')
+  if (typeof message.reasoning_content === 'string' && message.reasoning_content) model.returnsReasoningContent = true
+  if (endpoint === '/v1/chat/completions') return response
+  return ollamaChunk(endpoint, message, choice.logprobs, { reason: choice.finish_reason, usage: response.usage })
+}
+
+function ollamaChunk(endpoint: string, message: Message, logprobs?: Choice['logprobs'], end?: { reason?: string | null; usage?: Completion['usage'] }): Body {
+  const content = message.content ?? message.refusal ?? ''
+  const thinking = message.reasoning_content ?? message.reasoning
+  const tool_calls = message.tool_calls?.map(ollamaToolCall)
+  return {
+    created_at: new Date().toISOString(),
+    ...(endpoint === '/api/generate'
+      ? { response: content, thinking, tool_calls }
+      : { message: { role: 'assistant', content, thinking, tool_calls } }),
+    done: !!end,
+    logprobs: logprobs?.content ?? undefined,
+    done_reason: end ? end.reason === 'length' ? 'length' : 'stop' : undefined,
+    prompt_eval_count: end?.usage?.prompt_tokens,
+    prompt_eval_cached_count: end?.usage?.prompt_tokens_details?.cached_tokens,
+    eval_count: end?.usage?.completion_tokens,
+  }
+}
+
+/** Decode one SSE event at a time, keeping framing, aliases and the final
+ *  usage event consistent for both downstream protocols. */
+export class OpenAIChatStream {
+  private data: string[] = []
+  private calls = new Map<number, ToolCall>()
+  private usage?: Completion['usage']
+  private readonly expectedChoices: number
+  private readonly finishReasons = new Map<number, string>()
+  private hasChoice = false
+  private finished = false
+
+  error?: Error
+
+  constructor(
+    private model: ModelInfo,
+    private endpoint: string,
+    private observe: (event: Body) => void,
+    n?: unknown,
+  ) {
+    this.expectedChoices = !this.native && typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : 1
+  }
+
+  private get native() { return this.endpoint !== '/v1/chat/completions' }
+  get done() { return this.finished || !!this.error }
+
+  fail(): string {
+    // Upstream errors and invalid JSON can echo Authorization headers.
+    const message = 'Upstream chat stream failed'
+    this.error = new Error(message)
+    return this.native ? JSON.stringify({ error: message }) + '\n' :
+      'data: ' + JSON.stringify({ error: { message, type: 'server_error' } }) + '\n\n'
+  }
+
+  // A blank line ends an SSE event. A null line flushes the last event at EOF.
+  push(line: string | null): string {
+    if (this.done) return ''
+    if (line && line !== '\r') {
+      if (line.startsWith('data:')) this.data.push(line.slice(5).trim())
+      return ''
+    }
+    const payload = this.data.join('\n')
+    this.data = []
+    try {
+      if (payload === '[DONE]') return this.finish()
+      const output = payload ? this.accept(JSON.parse(payload)) : ''
+      return line === null ? output + this.finish(true) : output
+    } catch {
+      return this.fail()
+    }
+  }
+
+  private encode(message: Message, done = false, logprobs?: Choice['logprobs']): string {
+    const end = done ? { reason: this.finishReasons.get(0), usage: this.usage } : undefined
+    return JSON.stringify({ model: this.model.name, ...ollamaChunk(this.endpoint, message, logprobs, end) }) + '\n'
+  }
+
+  private accept(event: Completion & Body): string {
+    if (event.error || !Array.isArray(event.choices)) throw new Error('Invalid chat event')
+    if (event.usage) this.usage = event.usage
+    for (const choice of event.choices) {
+      const index = choice.index ?? (this.expectedChoices === 1 ? 0 : -1)
+      if (!Number.isSafeInteger(index) || index < 0 || index >= this.expectedChoices) throw new Error('Invalid choice index')
+      this.hasChoice = true
+      const reasoning = choice.delta?.reasoning_content
+      if (typeof reasoning === 'string' && reasoning) this.model.returnsReasoningContent = true
+      if (typeof choice.finish_reason === 'string' && choice.finish_reason) this.finishReasons.set(index, choice.finish_reason)
+    }
+    this.observe(event)
+    if (!this.native) return 'data: ' + JSON.stringify({ ...event, model: this.model.name }) + '\n\n'
+    const choice = event.choices[0]
+    const delta = choice?.delta
+    if (!delta) return ''
+    // Ollama expects tool arguments as objects. Join fragments by call index
+    // and parse only when the entire call has arrived.
+    for (const [i, fragment] of (delta.tool_calls ?? []).entries()) {
+      const index = fragment.index ?? i
+      const call = this.calls.get(index) ?? { index, function: { name: '', arguments: '' } }
+      if (fragment.id) call.id = fragment.id
+      call.function.name += fragment.function?.name ?? ''
+      call.function.arguments += fragment.function?.arguments ?? ''
+      this.calls.set(index, call)
+    }
+    if (!delta.content && !delta.reasoning_content && !delta.reasoning && !delta.refusal && !choice.logprobs?.content?.length) return ''
+    return this.encode({ ...delta, tool_calls: undefined }, false, choice.logprobs)
+  }
+
+  // A usage-only event can follow finish_reason. Wait for [DONE] or EOF.
+  private finish(atEof = false): string {
+    if (this.finished) return ''
+    this.finished = true
+    // Some single-choice servers send only [DONE]. At EOF or with multiple
+    // choices require a finish reason for every requested index.
+    if (!this.hasChoice || ((atEof || this.expectedChoices > 1) && this.finishReasons.size !== this.expectedChoices)) {
+      throw new Error('Incomplete chat stream')
+    }
+    if (!this.native) return 'data: [DONE]\n\n'
+    const calls = [...this.calls.values()]
+    return (calls.length ? this.encode({ tool_calls: calls }) : '') + this.encode({}, true)
+  }
+}

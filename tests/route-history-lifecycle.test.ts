@@ -477,7 +477,7 @@ describe('audio routes — history, capture, and auto-fast routing', () => {
   const previousCaptureDir = process.env.AUDIO_CAPTURE_DIR
   let captureDir: string
   beforeAll(async () => {
-    captureDir = await mkdtemp(join(tmpdir(), 'ollama-router-audio-'))
+    captureDir = await mkdtemp(join(tmpdir(), 'wolper-audio-'))
     process.env.AUDIO_CAPTURE_DIR = captureDir
     upstreamServer = http.createServer(async (req, res) => {
       if (req.method === 'POST' && req.url === '/v1/audio/speech') {

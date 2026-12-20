@@ -39,7 +39,7 @@ describe('dashboard settings', () => {
   })
 
   beforeEach(async () => {
-    directory = mkdtempSync(join(tmpdir(), 'ollama-router-settings-'))
+    directory = mkdtempSync(join(tmpdir(), 'wolper-settings-'))
     settingsFile = join(directory, 'router-settings.json')
     await start()
   })
@@ -47,6 +47,16 @@ describe('dashboard settings', () => {
   afterEach(async () => {
     await stop()
     rmSync(directory, { recursive: true, force: true })
+  })
+
+  it('identifies discovery responses to both WoLper and older routers', async () => {
+    for (const path of ['/api/version', '/api/tags', '/v1/models']) {
+      const response = await fetch(new URL(path, url))
+      await response.text()
+      expect(response.status).toBe(200)
+      expect(response.headers.get('x-wolper')).toBe('1')
+      expect(response.headers.get('x-ollama-router')).toBe('1')
+    }
   })
 
   it('gates reads and writes and rejects invalid edits as a unit', async () => {

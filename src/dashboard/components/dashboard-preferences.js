@@ -1,6 +1,7 @@
 import { MAX_VISIBLE_REQUESTS } from './dashboard-utils.js'
 
-export const preferencesKey = 'ollama-router.dashboard.v1'
+export const preferencesKey = 'wolper.dashboard.v1'
+export const legacyPreferencesKey = 'ollama-router.dashboard.v1'
 export const defaultPreferences = {
   requestsPerPage: MAX_VISIBLE_REQUESTS,
   showRequestPreviews: true,
@@ -10,7 +11,7 @@ export const defaultPreferences = {
 export function readPreferences() {
   let saved
   try {
-    saved = JSON.parse(localStorage.getItem(preferencesKey))
+    saved = JSON.parse(localStorage.getItem(preferencesKey) ?? localStorage.getItem(legacyPreferencesKey))
   } catch {
     // Storage may be disabled or contain an older, invalid value.
   }

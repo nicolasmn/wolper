@@ -64,7 +64,7 @@ function inventorySnapshot(
         : { measuredFootprint: info.measuredFootprint, recentLoadMs: info.recentLoadMs }),
     }]))
     const summary = {
-      host: node.host, reachable: node.reachable, cloud, lastSeen: node.lastSeen, mac: node.mac, models,
+      host: node.host, provider: node.provider, reachable: node.reachable, cloud, lastSeen: node.lastSeen, mac: node.mac, models,
       activeRequests: load.getCurrentLoad(host), atCapacity: load.isAtCapacity(host),
       utilization: load.getUtilization(host), maxConcurrentRequests: cloud ? null : load.getMaxConcurrentPerNode(),
     }
@@ -169,13 +169,20 @@ export function createAdminRouter({
   /**
    * POST /admin/inventory/nodes/:host/wake
    * Sends a Wake-on-LAN magic packet to an offline node.
-   * Requires the node to have a learned MAC address (comes online at least once).
+   * Requires a configured or learned MAC address.
    */
   r.post('/inventory/nodes/:host/wake', async (req, res) => {
     const host = decodeURIComponent(req.params.host)
     const node = discoveryManager.getNodes().get(host)
     if (!node) {
       res.status(404).json({ error: 'Node not found' })
+      return
+    }
+    if (node.discoveryRejected) {
+      const error = node.discoveryRejected === 'router'
+        ? 'This address belongs to another router. Configure the inference server URL directly.'
+        : 'Service responded but model discovery failed. Check URL and authentication.'
+      res.status(409).json({ error })
       return
     }
     if (node.reachable) {
@@ -189,9 +196,8 @@ export function createAdminRouter({
       return
     }
     try {
-      const { sendWakeOnLan } = await import('../network.js')
-      await sendWakeOnLan(node.mac)
-      logger.info({ host, mac: node.mac }, 'Wake-on-LAN sent via admin API')
+      await discoveryManager.wakeNode(host)
+      logger.info({ host, mac: node.mac }, 'Wake-on-LAN requested via admin API')
       res.json({ ok: true, host, mac: node.mac })
     } catch (err) {
       logger.error({ host, err: (err as Error).message }, 'Wake-on-LAN failed via admin API')

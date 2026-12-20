@@ -1,11 +1,11 @@
-// request-router.ts - Selects optimal Ollama node/model for each request
+// request-router.ts - Selects inference nodes and models for each request
 import { setImmediate as setImmediateAsync } from 'node:timers/promises'
 import { RequestAnalyzer, bodyHasImages, latestUserText } from './request-analyzer.js'
 import type { AnalysisResult } from './request-analyzer.js'
 import { createLogger } from './logger.js'
 import type { DiscoveryManager } from './discovery-manager.js'
-import { disabledModelsStore, forceModelStore, type LoadManager } from './routing-state.js'
-import { type LoadedModel, ModelInfo, NodeInfo, resolveModelName } from './models.js'
+import { aggregateModels, disabledModelsStore, forceModelStore, type LoadManager } from './routing-state.js'
+import { isLocalOllama, isReachableOllama, type LoadedModel, ModelInfo, NodeInfo, resolveModelName, VIRTUAL_MODELS } from './models.js'
 import { ROUTER_FALLBACK_TO_AUTO } from './config.js'
 import { cloudUsageStore } from './cloud-usage.js'
 import {
@@ -16,24 +16,19 @@ import {
   computeEvictionSignal,
   computeWarmSignal,
   estimateFootprint,
-  fitsContext,
+  fitsInput,
   scoreCandidate,
 } from './routing-score.js'
 import { planInference, type InferencePlan } from './inference-plan.js'
 import { EffortClassifier } from './effort-classifier.js'
 import { requestsThinking } from './reasoning.js'
+import { OPENAI_WAKE_TIMEOUT_MS, supportsOpenAIChat, supportsRequest } from './openai-node.js'
 import { tuningDefaults, type TuningSettings } from './router-settings.js'
 import type { ScoreBreakdown } from './routing-score.js'
 
 const logger = createLogger('router')
 
-/** Virtual model aliases exposed in catalog and used by ollama.ts */
-export const VIRTUAL_MODELS = new Set<string>([
-  'auto',
-  'auto-fast',
-  'auto-think',
-  'auto-local',
-])
+export { VIRTUAL_MODELS }
 
 const STALE_SCAN_THRESHOLD_MS = 5 * 60 * 1000
 
@@ -128,6 +123,7 @@ export interface RoutingCandidate {
 export interface ModelCatalogEntry {
   id: string
   object: string
+  created?: number
   owned_by: string
   capabilities: string[] | null
   /** Advertised context window length. For virtual aliases this is the minimum
@@ -141,6 +137,7 @@ export interface RouterError extends Error {
   statusCode?: number
   code?: string
   upstreamDetail?: string
+  retryAfter?: string
 }
 
 /**
@@ -230,11 +227,13 @@ export class RequestRouter {
   /** Resolve a tagless requested name without rewriting the body: raw
    *  forwarding checks the original `model` against the chosen one, so a
    *  rewritten body would make the router send stale raw bytes upstream. */
-  private _resolveRequestModel(name: unknown): string {
+  private _resolveRequestModel(name: unknown, analysis: AnalysisResult): string {
     if (typeof name !== 'string') return ''
-    if (VIRTUAL_MODELS.has(name)) return name
+    // A configured chat alias keeps its identity while the model is unloaded.
+    if (VIRTUAL_MODELS.has(name) || (supportsOpenAIChat(analysis) && this.discovery.isKnownOpenAIModel(name))) return name
     const known = new Set<string>()
     for (const node of this.discovery.getNodes().values()) {
+      if (!supportsRequest(node, analysis)) continue
       for (const modelName of node.models.keys()) known.add(modelName)
     }
     return resolveModelName(name, known)
@@ -248,7 +247,7 @@ export class RequestRouter {
   }
 
   /**
-   * Polls for up to WOL_WAIT_TIMEOUT_MS for live candidates to appear.
+   * Polls for live candidates, allowing extra time for chat-server startup.
    * Returns the first non-null candidate list, or null if timed out.
    */
   private async _waitForWol(
@@ -258,24 +257,29 @@ export class RequestRouter {
     signal?: AbortSignal,
     options: SelectionOptions = {},
   ): Promise<RoutingCandidate[] | null> {
-    const deadline = Date.now() + WOL_WAIT_TIMEOUT_MS
+    const waitingForOpenAI = this.discovery.isOpenAIWakePending(model)
+    // A partial startup catalog can temporarily hide the only capable replica.
+    const wake = { requireFit: !VIRTUAL_MODELS.has(model) && this.discovery.hasFittingReplica(model, analysis) }
+    const timeout = waitingForOpenAI ? OPENAI_WAKE_TIMEOUT_MS : WOL_WAIT_TIMEOUT_MS
+    const deadline = Date.now() + timeout
     while (Date.now() < deadline) {
       if (signal?.aborted) return null
       await new Promise<void>((r) => setTimeout(r, WOL_POLL_INTERVAL_MS))
       if (signal?.aborted) return null
-      const candidates = this._selectCandidates(model, analysis, reqBody, options)
+      const candidates = this._selectCandidates(model, analysis, reqBody, options, wake)
       if (candidates) {
         logger.info({ model }, 'Node came online after WoL — routing request')
         return candidates
       }
+      if (waitingForOpenAI && !this.discovery.isChatWakePending(model, analysis)) return null
     }
-    logger.warn({ model }, 'WoL wait timed out — no candidate came online within 30 s')
+    logger.warn({ model, timeout }, 'WoL wait timed out before the requested model was ready')
     return null
   }
 
   /**
    * Selects candidates, and if none are available triggers WoL for matching
-   * offline nodes before polling up to 30 s for them to come back.
+   * offline nodes before waiting for a ready model.
    */
   private async _selectWithWolFallback(
     model: string,
@@ -320,7 +324,7 @@ export class RequestRouter {
     let candidate: { host: string; model: ModelInfo; loaded?: LoadedModel; family: string; size: number; busy: boolean } | undefined
     const now = Date.now()
     for (const [host, node] of this.discovery.getNodes()) {
-      if (!node.reachable || node.cloud || !node.loaded) continue
+      if (!node.reachable || !isLocalOllama(node) || !node.loaded) continue
       const busy = !this.load.canAcceptRequest(host)
       if (!cold && busy) continue
       const resident = node.loaded.models.filter(m => !m.expiresAt || m.expiresAt > now)
@@ -397,7 +401,9 @@ export class RequestRouter {
 
     // Conversation fast-path: running threads with a stable conversation id
     // reuse the previous routing decision without re-analyzing the body.
-    const peeked = forcedModel ? null : this.peekCachedRouting(reqBody)
+    const scope = analysis?.endpointType ?? task
+    const useCache = !forcedModel && !analysis?.native
+    const peeked = useCache ? this.peekCachedRouting(reqBody, scope) : null
     if (peeked) {
       logger.debug({ model: peeked[0]?.modelName, node: peeked[0]?.nodeHost }, 'Conversation cache hit — reusing routing decision')
       return peeked
@@ -405,7 +411,7 @@ export class RequestRouter {
 
     // Signal cache hit: cheap key (no text analysis), reuse previous routing
     // decision and skip full candidate enumeration and scoring.
-    const signalHit = forcedModel ? null : this.peekSignalCache(reqBody)
+    const signalHit = useCache ? this.peekSignalCache(reqBody, scope) : null
     if (signalHit) {
       logger.debug({ model: signalHit[0]?.modelName, node: signalHit[0]?.nodeHost }, 'Signal cache hit — reusing routing decision')
       return signalHit
@@ -431,7 +437,7 @@ export class RequestRouter {
         }
       }
     }
-    const model = this._resolveRequestModel(forcedModel ?? reqBody.model) || 'auto'
+    const model = this._resolveRequestModel(forcedModel ?? reqBody.model, finalAnalysis) || 'auto'
     logger.debug({ model, originalModel, forced: !!forcedModel, ...finalAnalysis }, 'Routing analysis')
 
     let result: RoutingCandidate[] | null
@@ -444,10 +450,10 @@ export class RequestRouter {
     if (forcedModel) this._tagForced(result)
     if (needsWarmup && result?.length && !signal?.aborted) void this.warmEmbedder()
 
-    // Cache successful routing for reuse by similar follow-up requests.
-    if (result && result.length > 0 && !forcedModel && this.canCacheRanking(reqBody)) {
-      this._routingCacheSet(this._cheapRoutingCacheKey(reqBody)!, result)
-      const convKey = this._conversationCacheKey(reqBody)
+    // A tag expansion can be superseded by a newly discovered exact match.
+    if (result?.length === 1 && result[0].modelName === reqBody.model && useCache && this.canCacheRanking(reqBody)) {
+      this._routingCacheSet(this._cheapRoutingCacheKey(reqBody, scope)!, result)
+      const convKey = this._conversationCacheKey(reqBody, scope)
       if (convKey) this._conversationCacheSet(convKey, result)
     }
     return result
@@ -465,7 +471,8 @@ export class RequestRouter {
     if (signal?.aborted) return null
     const originalModel = (reqBody.model as string) || 'auto'
     const forcedModel = this._consumeOverride(reqBody.model)
-    const model = this._resolveRequestModel(forcedModel ?? reqBody.model) || 'auto'
+    const analysis = this.analyzer.analyze(reqBody, 'systemone')
+    const model = this._resolveRequestModel(forcedModel ?? reqBody.model, analysis) || 'auto'
     const maxCriteria = maxChoiceCriteria(reqBody)
     if (!VIRTUAL_MODELS.has(model) && maxCriteria > 0) {
       // The limit belongs to the model, not to an individual host.
@@ -484,7 +491,6 @@ export class RequestRouter {
         ) as RouterError
       }
     }
-    const analysis = this.analyzer.analyze(reqBody, 'systemone')
     logger.debug({ model, originalModel, forced: !!forcedModel, ...analysis }, 'SystemOne routing analysis')
     let result: RoutingCandidate[] | null
     try {
@@ -520,15 +526,15 @@ export class RequestRouter {
     if (signal?.aborted) return null
     await this._performOnRequestScan()
     if (signal?.aborted) return null
-    const requestedModel = this._resolveRequestModel(reqBody.model) || 'auto-fast'
     const finalAnalysis = analysis ?? this.analyzer.analyze(reqBody, 'audio')
+    const requestedModel = this._resolveRequestModel(reqBody.model, finalAnalysis) || 'auto-fast'
     const capability = taskType === 'speech' ? 'speech' : 'audio'
 
     const nodes = this.discovery.getNodes()
 
     // Exact existing model name → direct hit on the node hosting it.
     for (const [nodeHost, node] of nodes) {
-      if (!node.reachable) continue
+      if (!isReachableOllama(node)) continue
       const modelInfo = node.models.get(requestedModel)
       if (!modelInfo) continue
       if (disabledModelsStore.isDisabled(nodeHost, requestedModel)) continue
@@ -542,7 +548,7 @@ export class RequestRouter {
     const pressure = cloudUsagePressure(cloudUsageStore.get())
     const audioProfile = TaskProfile.from(finalAnalysis, requestedModel)
     for (const [nodeHost, node] of nodes) {
-      if (!node.reachable) continue
+      if (!isReachableOllama(node)) continue
       if (!this.load.canAcceptRequest(nodeHost)) continue
       for (const [modelName, modelInfo] of node.models) {
         if (disabledModelsStore.isDisabled(nodeHost, modelName)) continue
@@ -565,7 +571,7 @@ export class RequestRouter {
         await new Promise<void>((r) => setTimeout(r, WOL_POLL_INTERVAL_MS))
         if (signal?.aborted) return null
         for (const [nodeHost, node] of this.discovery.getNodes()) {
-          if (!node.reachable) continue
+          if (!isReachableOllama(node)) continue
           if (!this.load.canAcceptRequest(nodeHost)) continue
           for (const [modelName, modelInfo] of node.models) {
             if (disabledModelsStore.isDisabled(nodeHost, modelName)) continue
@@ -624,10 +630,12 @@ export class RequestRouter {
     const nodes = this.discovery.getNodes()
     let min = Infinity
     for (const [, node] of nodes) {
+      if (node.discoveryRejected) continue
       if (alias === 'auto-local' && node.cloud) continue
-      for (const [, modelInfo] of node.models) {
+      for (const [name, modelInfo] of node.models) {
+        if (disabledModelsStore.isDisabled(node.host, name)) continue
         const { profile } = modelInfo
-        if (profile.isEmbedding || profile.isSpeechSynthesis) continue
+        if (!profile.isChatCapable) continue
         if (alias === 'auto-think' && !profile.supportsThinking) continue
         const ctx = profile.contextLength || 0
         if (ctx > 0 && ctx < min) min = ctx
@@ -637,31 +645,23 @@ export class RequestRouter {
   }
 
   getModelCatalog(): ModelCatalogEntry[] {
-    const seen = new Map<string, ModelCatalogEntry>()
-    for (const node of this.discovery.getNodes().values()) {
-      // Include offline (sleeping) nodes — their known models are still
-      // theoretically available and get woken via WoL before routing.
-      for (const [modelName, modelInfo] of node.models) {
-        if (disabledModelsStore.isDisabled(node.host, modelName)) continue
-        if (!seen.has(modelName)) {
-          const caps = modelInfo.profile.capabilityList
-          seen.set(modelName, {
-            id: modelName,
-            object: 'model',
-            owned_by: node.cloud ? 'ollama-cloud' : 'ollama',
-            capabilities: caps.length > 0 ? caps : null,
-            context_length: modelInfo.profile.contextLength || 0,
-          })
-        }
-      }
+    const models: ModelCatalogEntry[] = []
+    for (const [id, entry] of aggregateModels(this.discovery.getNodes().values())) {
+      const { modelInfo, node, capabilities, contextLength } = entry
+      models.push({
+        id, object: 'model',
+        ...(modelInfo.created !== undefined ? { created: modelInfo.created } : {}),
+        owned_by: modelInfo.owner ?? (node.cloud ? 'ollama-cloud' : 'ollama'),
+        capabilities: capabilities.size ? [...capabilities] : null,
+        context_length: contextLength || 0,
+      })
     }
-    const models = [...seen.values()]
     for (const alias of VIRTUAL_MODELS) {
       if (alias === 'auto-local' && !this.discovery.getCloudInfo().configured) continue
       models.push({
         id: alias,
         object: 'model',
-        owned_by: 'ollama-router',
+        owned_by: 'wolper',
         capabilities: null,
         context_length: this._minContextForAlias(alias),
       })
@@ -676,7 +676,7 @@ export class RequestRouter {
    *  two requests with the same cheap fields but very different text may
    *  collide and reuse a suboptimal (but still viable) model.
    */
-  private _cheapRoutingCacheKey(reqBody: Record<string, unknown>): string | null {
+  private _cheapRoutingCacheKey(reqBody: Record<string, unknown>, scope: string): string | null {
     const model = String(reqBody.model || 'auto')
     const tools = Array.isArray(reqBody.tools) && (reqBody.tools as unknown[]).length > 0
     const messages = Array.isArray(reqBody.messages) ? (reqBody.messages as unknown[]) : []
@@ -707,20 +707,19 @@ export class RequestRouter {
     const sizeBucket = Math.floor(textLen / ROUTING_TOKEN_BUCKET) * ROUTING_TOKEN_BUCKET
     const messageCountBucket = Math.floor(messages.length / 10) * 10
     return [
-      'sig', model, tools, needsVision, needsAudio, maxTokensBucket, sizeBucket, messageCountBucket,
+      'sig', scope, model, tools, needsVision, needsAudio, maxTokensBucket, sizeBucket, messageCountBucket,
     ].join('|')
   }
 
   /** Signal-cache peek: returns cached candidates for a similar request without
    *  running RequestAnalyzer. Returns null on miss. */
-  peekSignalCache(reqBody: Record<string, unknown>): RoutingCandidate[] | null {
+  peekSignalCache(reqBody: Record<string, unknown>, scope = 'chat'): RoutingCandidate[] | null {
     if (!this.canCacheRanking(reqBody)) return null
-    const key = this._cheapRoutingCacheKey(reqBody)
+    const key = this._cheapRoutingCacheKey(reqBody, scope)
     if (!key) return null
     const cached = this.#routingCache.get(key)
     if (!cached || Date.now() - cached.cachedAt > ROUTING_CACHE_TTL_MS) return null
-    const top = cached.candidates[0]
-    if (!top || !this._canReuseCandidate(top)) return null
+    if (!cached.candidates.every(c => this._canReuseCandidate(c))) return null
     return cached.candidates
   }
 
@@ -734,11 +733,15 @@ export class RequestRouter {
 
   /** Both caches must yield to the next one-shot model override. */
   private _canReuseCandidate(candidate: RoutingCandidate): boolean {
-    if (forceModelStore.get()) return false
-    const node = this.discovery.getNodes().get(candidate.nodeHost)
-    if (!node || !node.reachable) return false
-    if (!node.models.has(candidate.modelName)) return false
-    if (disabledModelsStore.isDisabled(candidate.nodeHost, candidate.modelName)) return false
+    if (forceModelStore.get() || this.discovery.isOpenAIWakePending(candidate.modelName)) return false
+    if (!this.discovery.isModelAvailable(candidate.nodeHost, candidate.modelInfo)) return false
+    // Another replica may have recovered or finished a request since selection.
+    // Shared names need fresh load scores, even on a conversation cache hit.
+    for (const other of this.discovery.getNodes().values()) {
+      if (other.host === candidate.nodeHost) continue
+      const replica = other.models.get(candidate.modelName)
+      if (replica && !replica.profile.supportsDecision && !disabledModelsStore.isDisabled(other.host, replica.name)) return false
+    }
     try {
       return this.load.canAcceptRequest(candidate.nodeHost)
     } catch {
@@ -757,25 +760,24 @@ export class RequestRouter {
    * (e.g. suddenly adding images or code) is not re-detected on a cache hit —
    * accepted because running threads rarely change model needs mid-conversation.
    */
-  peekCachedRouting(reqBody: Record<string, unknown>): RoutingCandidate[] | null {
+  peekCachedRouting(reqBody: Record<string, unknown>, scope = 'chat'): RoutingCandidate[] | null {
     if (!this.canCacheRanking(reqBody)) return null
-    const key = this._conversationCacheKey(reqBody)
+    const key = this._conversationCacheKey(reqBody, scope)
     if (!key) return null
     const cached = this.#conversationCache.get(key)
     if (!cached || Date.now() - cached.cachedAt > ROUTING_CONV_TTL_MS) return null
-    const top = cached.candidates[0]
-    if (!top || !this._canReuseCandidate(top)) return null
+    if (!cached.candidates.every(c => this._canReuseCandidate(c))) return null
     return cached.candidates
   }
 
-  private _conversationCacheKey(reqBody: Record<string, unknown>): string | null {
+  private _conversationCacheKey(reqBody: Record<string, unknown>, scope: string): string | null {
     const convId = extractConversationId(reqBody)
     if (!convId) return null
     const model = String(reqBody.model || 'auto')
     const { stream, maxTokensBucket, tools, messageCount, needsVision, needsAudio } =
       cheapSignals(reqBody)
     return [
-      'conv', convId, model, stream, maxTokensBucket, tools, messageCount,
+      'conv', scope, convId, model, stream, maxTokensBucket, tools, messageCount,
       needsVision, needsAudio,
     ].join('|')
   }
@@ -804,6 +806,7 @@ export class RequestRouter {
     analysis: AnalysisResult,
     reqBody: Record<string, unknown>,
     options: SelectionOptions = {},
+    wake?: { requireFit: boolean },
   ): RoutingCandidate[] | null {
     if (options.decisionOnly) {
       options = { decisionOnly: true, maxCriteria: maxChoiceCriteria(reqBody) }
@@ -813,9 +816,12 @@ export class RequestRouter {
       return this._selectVirtual(model, analysis, options)
     }
     try {
-      return this._selectConcrete(model, analysis, options)
+      return this._selectConcrete(model, analysis, options, wake?.requireFit)
     } catch (err) {
       const routerErr = err as RouterError
+      // The requested name was known when wake began. A partial catalog
+      // during startup must never turn that request into a different model.
+      if (routerErr.code === 'MODEL_NOT_FOUND' && wake) return null
       if (routerErr.code === 'MODEL_NOT_FOUND' && this.fallbackToAuto) {
         logger.warn(
           { model },
@@ -839,7 +845,7 @@ export class RequestRouter {
     const { decisionOnly = false, maxCriteria = 0 } = options
 
     for (const [nodeHost, node] of nodes) {
-      if (!node.reachable) continue
+      if (!node.reachable || !supportsRequest(node, analysis)) continue
       if (alias === 'auto-local' && node.cloud) continue
       if (!this.load.canAcceptRequest(nodeHost)) continue
 
@@ -860,11 +866,8 @@ export class RequestRouter {
           // Embedding and speech-synthesis models never serve text chat.
           if (caps.isEmbedding || caps.isSpeechSynthesis) continue
         }
-        if (analysis.needsTools && !caps.supportsTools) continue
-        if (analysis.needsVision && !caps.supportsVision) continue
-        if (analysis.needsAudio && !caps.supportsAudio) continue
+        if (!fitsInput(caps, analysis)) continue
         if (alias === 'auto-think' && !caps.supportsThinking) continue
-        if (!fitsContext(caps.contextLength, analysis)) continue
         const plan = this.planFor(node, modelInfo, analysis)
         if (this.tuning.adaptiveContext && caps.contextLength > 0 && plan &&
             Math.max(analysis.explicitContext ?? 0, plan.input + analysis.maxOutputTokens) > caps.contextLength) continue
@@ -909,6 +912,7 @@ export class RequestRouter {
     model: string,
     analysis: AnalysisResult,
     options: SelectionOptions = {},
+    requireFit = false,
   ): RoutingCandidate[] | null {
     const nodes = this.discovery.getNodes()
     const candidates: RoutingCandidate[] = []
@@ -918,14 +922,14 @@ export class RequestRouter {
     const profile = TaskProfile.from(NEUTRAL_ANALYSIS, 'auto')
     const { decisionOnly = false } = options
     for (const [nodeHost, node] of nodes) {
-      if (!node.reachable) continue
+      if (!node.reachable || !supportsRequest(node, analysis)) continue
       if (!this.load.canAcceptRequest(nodeHost)) continue
       const modelInfo = node.models.get(model)
       if (!modelInfo) continue
       if (disabledModelsStore.isDisabled(nodeHost, model)) continue
       if (decisionOnly) {
         if (!modelInfo.profile.supportsDecision) continue
-      } else if (modelInfo.profile.supportsDecision) {
+      } else if (modelInfo.profile.supportsDecision || !this.discovery.fitsNamedInput(modelInfo, analysis, requireFit)) {
         continue
       }
       const request = analysis.effort || this.tuning.adaptiveContext || this.tuning.predictiveRouting ? analysis : NEUTRAL_ANALYSIS
@@ -941,7 +945,7 @@ export class RequestRouter {
         modelExists = true
         if (modelInfo.profile.supportsDecision) decisionCapable = true
       }
-      if (!modelExists) {
+      if (!modelExists && !this.discovery.isKnownOpenAIModel(model)) {
         const err = Object.assign(new Error(`Model not found: ${model}`), {
           statusCode: 404,
           code: 'MODEL_NOT_FOUND',
@@ -984,7 +988,7 @@ export class RequestRouter {
 
   private planFor(node: NodeInfo, model: ModelInfo, analysis: AnalysisResult) {
     if (analysis.native === undefined) return
-    const localSnapshot = !node.cloud && !model.profile.isRemote && node.loaded !== null
+    const localSnapshot = isLocalOllama(node) && !model.profile.isRemote && node.loaded !== null
     const loaded = localSnapshot ? node.loaded?.models.find(m => m.name === model.name &&
       (!m.expiresAt || m.expiresAt > Date.now())) : undefined
     return planInference(model, analysis, loaded, localSnapshot && !loaded, this.tuning.adaptiveContext && localSnapshot)
@@ -1002,6 +1006,13 @@ export class RequestRouter {
     plan = this.planFor(node, modelInfo, analysis),
   ): RoutingCandidate {
     const remote = node.cloud || !!modelInfo.profile.isRemote
+    // Chat-completions servers control residency. An earlier dispatch is
+    // insufficient evidence of warmth and can outweigh the live load score.
+    const warm = node.provider === 'openai'
+      ? node.loaded?.models.some(m => m.name === modelName)
+        ? { value: 1, detail: 'server reports model loaded' }
+        : { value: 0, detail: 'model residency unknown' }
+      : computeWarmSignal(modelInfo, node.models, remote)
     const rationale = scoreCandidate({
       plan,
       predictive: this.tuning.predictiveRouting,
@@ -1011,9 +1022,7 @@ export class RequestRouter {
       analysis,
       isCloud: node.cloud,
       utilization: this.load.getUtilization(nodeHost),
-      warm: plan && this.tuning.predictiveRouting
-        ? { value: 0, detail: '' }
-        : computeWarmSignal(modelInfo, node.models, remote),
+      warm: plan && this.tuning.predictiveRouting ? { value: 0, detail: '' } : warm,
       eviction: computeEvictionSignal(
         modelInfo,
         node.models,

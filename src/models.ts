@@ -2,6 +2,8 @@
 
 import type { Workloads } from './inference-plan.js'
 
+export const VIRTUAL_MODELS = new Set(['auto', 'auto-fast', 'auto-think', 'auto-local'])
+
 /** Upstream Ollama /api/show reasoning-effort metadata, passed through verbatim. */
 export interface ThinkingMetadata {
   values: Array<string | boolean>
@@ -95,7 +97,7 @@ export interface ModelInfoJSON {
   lastRoutedAt?: number
 }
 
-/** A model currently resident in a node's memory, as reported by GET /api/ps. */
+/** A resident model reported by Ollama or a server with residency metadata. */
 export interface LoadedModel {
   name: string
   digest?: string
@@ -109,7 +111,7 @@ export interface LoadedModel {
   expiresAt: number
 }
 
-/** Snapshot of a node's loaded models from the latest successful /api/ps poll. */
+/** Snapshot of a node's loaded models from the latest successful poll. */
 export interface LoadedState {
   models: LoadedModel[]
   /** Epoch ms of the poll that produced this snapshot. */
@@ -131,6 +133,14 @@ export interface NodeMemoryLearning {
 }
 
 export class ModelInfo {
+  /** OpenAI model ID on the wire, which can differ from this model's public name. */
+  upstreamId?: string
+  /** Missing capability metadata differs from an explicit text-only list. */
+  capabilitiesDeclared?: boolean
+  /** Observed OpenAI extension for returning assistant reasoning on tool follow-ups. */
+  returnsReasoningContent?: boolean
+  owner?: string
+  created?: number
   workloads?: Workloads
   recentTps = 0
   /** Time to first token and load duration in ms; zero until measured. */
@@ -152,6 +162,7 @@ export class ModelInfo {
 
 export interface NodeInfoJSON {
   host: string
+  provider?: NodeInfo['provider']
   reachable: boolean
   lastSeen: number
   failures: number
@@ -164,6 +175,8 @@ export interface NodeInfoJSON {
 
 export class NodeInfo {
   reachable = false
+  /** A router stays excluded until valid discovery. A service may later go to sleep. */
+  discoveryRejected: 'router' | 'service' | null = null
   lastSeen = 0
   failures = 0
   lastFailure = 0
@@ -173,7 +186,17 @@ export class NodeInfo {
   loaded: LoadedState | null = null
   memory: NodeMemoryLearning = { fitBytes: 0, noFitBytes: 0, maxLoaded: 0, maxSeenLoaded: 0, lastSnapshot: null }
 
-  constructor(public host: string, public cloud = false) {}
+  constructor(public host: string, public cloud = false, public provider: 'ollama' | 'openai' = 'ollama') {}
+}
+
+/** Only local Ollama runners expose memory observations and runner controls. */
+export function isLocalOllama(node: { cloud: boolean; provider?: NodeInfo['provider'] }): boolean {
+  return !node.cloud && node.provider !== 'openai'
+}
+
+/** Ollama-only endpoints can also be supported by a configured cloud node. */
+export function isReachableOllama(node: NodeInfo): boolean {
+  return node.reachable && node.provider !== 'openai'
 }
 
 export function resolveModelName(requested: string, knownNames: Iterable<string>): string {

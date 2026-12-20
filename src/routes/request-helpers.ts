@@ -1,7 +1,7 @@
 // request-helpers.ts - Shared request handling utilities
 import { request } from 'undici'
 import { pipeline } from 'node:stream/promises'
-import { Transform } from 'node:stream'
+import { StringDecoder } from 'node:string_decoder'
 import type { Request, Response } from 'express'
 import type { RouterSettingsStore } from '../router-settings.js'
 import { INFERENCE_TIMEOUT } from '../config.js'
@@ -11,6 +11,7 @@ import type { LoadManager } from '../routing-state.js'
 import type { RequestHistoryManager } from '../request-history.js'
 import type { RoutingCandidate, RouterError } from '../request-router.js'
 import { applyControls, isNativeGeneration } from '../reasoning.js'
+import { OpenAIChatStream, toChatCompletion, fromChatCompletion } from '../openai-chat.js'
 import type { PromptUsage } from '../inference-plan.js'
 import { cloudUsageStore } from '../cloud-usage.js'
 
@@ -174,6 +175,7 @@ function respondNoCandidates(
 
 export interface SelectCandidatesOptions {
   requestId: string
+  signal?: AbortSignal
   reqBody: Record<string, unknown>
   taskType: string
   res: Response
@@ -189,6 +191,10 @@ export async function selectCandidatesOrHandleError(
   const { requestId, reqBody, taskType, res, requestHistoryManager, selectFn, selectionErrorMessage, logger: routeLogger } = opts
   try {
     const candidates = await selectFn(reqBody)
+    if (opts.signal?.aborted) {
+      requestHistoryManager.finishRequest(requestId, { status: 'aborted', responseStatus: 0, error: 'Request aborted' })
+      return null
+    }
     if (hasNoCandidates(candidates)) {
       requestHistoryManager.finishRequest(requestId, {
         status: 'failed',
@@ -229,18 +235,8 @@ export function isAbortError(err: RouterError | null | undefined): boolean {
   return (
     err?.name === 'AbortError' ||
     err?.code === 'ABORT_ERR' ||
-    err?.code === 'ERR_ABORTED' ||
-    err?.code === 'ECONNRESET' ||
-    err?.code === 'ECONNABORTED'
+    err?.code === 'ERR_ABORTED'
   )
-}
-
-function bindAbortSignal(signal: AbortSignal | undefined, controller: AbortController): () => void {
-  if (!signal) return () => {}
-  if (signal.aborted) { controller.abort(); return () => {} }
-  const onAbort = () => controller.abort()
-  signal.addEventListener('abort', onAbort, { once: true })
-  return () => signal.removeEventListener('abort', onAbort)
 }
 
 /** Upstream decision models reject oversized questions with a 400 that states
@@ -259,13 +255,15 @@ function upstreamErrorMessage(err: RouterError): string {
   return detail
 }
 
-function categorizeFailure(err: RouterError): { failureCategory: string; retryHint: string } {  const statusCode = typeof err?.statusCode === 'number' ? Number(err.statusCode) : 0
+function categorizeFailure(err: RouterError): { failureCategory: string; retryHint: string } {
+  const statusCode = err?.statusCode ?? 0
   if (isAbortError(err)) return { failureCategory: 'client_abort', retryHint: 'no_retry' }
+  if ([400, 413, 422].includes(statusCode)) return { failureCategory: 'invalid_request', retryHint: 'no_retry' }
   if (statusCode === 429 || statusCode === 503 || err?.message === 'Node busy')
     return { failureCategory: 'capacity', retryHint: 'retry_later' }
   if (err?.code === 'UND_ERR_HEADERS_TIMEOUT' || err?.code === 'UND_ERR_BODY_TIMEOUT' || err?.code === 'ETIMEDOUT')
     return { failureCategory: 'timeout', retryHint: 'switch_model' }
-  if (err?.code === 'ECONNREFUSED' || err?.code === 'EAI_AGAIN' || err?.code === 'ENOTFOUND' || err?.code === 'ECONNRESET')
+  if (['ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNRESET', 'ECONNABORTED', 'UND_ERR_SOCKET'].includes(err?.code ?? ''))
     return { failureCategory: 'network', retryHint: 'retry_later' }
   if (statusCode >= 500) return { failureCategory: 'upstream_error', retryHint: 'switch_model' }
   return { failureCategory: 'upstream_error', retryHint: 'retry_now' }
@@ -277,7 +275,7 @@ type FetchedImage = { base64: string; mediaType: string }
 async function fetchImageAsBase64(url: string): Promise<FetchedImage | null> {
   try {
     const { fetch } = await import('undici')
-    const resp = await fetch(url, { headers: { 'User-Agent': 'ollama-router/1.0' } })
+    const resp = await fetch(url, { headers: { 'User-Agent': 'wolper/1.0' } })
     if (!resp.ok) {
       logger.warn({ url, status: resp.status }, 'Image URL fetch returned non-2xx, passing through')
       return null
@@ -472,55 +470,107 @@ export function inferenceTimeout(res: Response): number {
   return settings?.values.inferenceTimeout ?? INFERENCE_TIMEOUT
 }
 
-export async function forwardRequest(
-  baseUrl: string,
-  modelName: string,
-  reqBody: Record<string, unknown>,
-  endpoint: string,
-  options: { signal?: AbortSignal; apiKey?: string; rawBody?: Buffer | null; timeout?: number } = {},
-): Promise<unknown> {
-  const useRaw = options.rawBody != null && canForwardRaw(reqBody, modelName, endpoint)
-  const bodyPayload = useRaw
-    ? options.rawBody!
-    : JSON.stringify(await sanitizeMessages({ ...reqBody, model: modelName }, endpoint))
-
-  const resp = await request(`${baseUrl}${endpoint}`, {
-    method: 'POST',
-    headers: buildHeaders(options.apiKey ?? ''),
-    body: bodyPayload,
-    headersTimeout: options.timeout ?? INFERENCE_TIMEOUT,
-    bodyTimeout: options.timeout ?? INFERENCE_TIMEOUT,
-    signal: options.signal,
-  })
-  if (resp.statusCode === 503) {
-    await resp.body.dump()
-    throw new Error('Node busy')
-  }
-  if (resp.statusCode < 200 || resp.statusCode >= 300) {
-    let detail = ''
-    try { detail = await resp.body.text() } catch { /* ignore */ }
-    throw Object.assign(new Error(`HTTP ${resp.statusCode}${detail ? ': ' + detail : ''}`), { statusCode: resp.statusCode, upstreamDetail: detail }) as RouterError
-  }
-  return resp.body.json()
+function isChatEndpoint(endpoint: string): boolean {
+  return isNativeGeneration(endpoint) || endpoint === '/v1/chat/completions'
 }
 
-// Account for the exact native window we send, including a client's explicit
-// num_ctx. Streaming and retry attempts must reserve the same projected size.
-function prepareDispatch(
+// Build the upstream request per attempt. A retry may switch protocols, keys,
+// model IDs and inference settings. Never mutate the caller's original body.
+async function prepareDispatch(
   discovery: DiscoveryManager, candidate: RoutingCandidate, body: Record<string, unknown>, endpoint: string,
+  rawBody?: Buffer | null,
 ) {
   const { nodeHost, modelName, plan } = candidate
   const outgoing = applyControls(body, endpoint, plan?.think, plan?.numCtx)
+  const upstreamId = candidate.modelInfo?.upstreamId
+  const apiKey = discovery.getNodeApiKey(nodeHost)
+  if (upstreamId) {
+    const native = isNativeGeneration(endpoint)
+    if (!isChatEndpoint(endpoint)) throw new Error('Unsupported OpenAI node endpoint')
+    const requestBody = { ...outgoing, model: upstreamId }
+    if (endpoint === '/api/chat') mergeTopLevelImages(requestBody)
+    const payload = !native && rawBody && outgoing === body && body.model === upstreamId
+      ? rawBody : JSON.stringify(native ? toChatCompletion(requestBody, endpoint, candidate.modelInfo) : requestBody)
+    discovery.noteModelDispatched(nodeHost, modelName)
+    return { url: nodeHost + '/v1/chat/completions', endpoint, payload, apiKey, openai: true }
+  }
+
   const context = isNativeGeneration(endpoint)
     ? (outgoing.options as { num_ctx?: unknown } | undefined)?.num_ctx : undefined
   discovery.noteModelDispatched(nodeHost, modelName, Date.now(), typeof context === 'number' ? context : undefined)
-  return outgoing
+  const payload = rawBody && outgoing === body && canForwardRaw(body, modelName, endpoint)
+    ? rawBody : JSON.stringify(await sanitizeMessages({ ...outgoing, model: modelName }, endpoint))
+  return { url: nodeHost + endpoint, endpoint, payload, apiKey, openai: false }
+}
+
+type Dispatch = Awaited<ReturnType<typeof prepareDispatch>>
+
+async function sendInference(dispatch: Dispatch, timeout: number, signal?: AbortSignal) {
+  const resp = await request(dispatch.url, {
+    method: 'POST',
+    headers: buildHeaders(dispatch.apiKey),
+    body: dispatch.payload,
+    headersTimeout: timeout,
+    bodyTimeout: timeout,
+    signal,
+  })
+  if (resp.statusCode < 200 || resp.statusCode >= 300) {
+    let detail = ''
+    try {
+      // A server's diagnostic may echo the upstream Authorization header.
+      if (isChatEndpoint(dispatch.endpoint) || resp.statusCode === 503) await resp.body.dump()
+      else detail = await resp.body.text()
+    } catch { /* ignore */ }
+    const message = resp.statusCode === 503 ? 'Node busy' : `HTTP ${resp.statusCode}${detail ? ': ' + detail : ''}`
+    throw Object.assign(new Error(message), {
+      statusCode: resp.statusCode, upstreamDetail: detail, retryAfter: resp.headers?.['retry-after'],
+    }) as RouterError
+  }
+  return resp
+}
+
+/** Limit replays to explicit rejections and failures before a connection.
+ *  A timeout or broken connection may mean a generation is already running. */
+function canRetryChat(err: RouterError): boolean {
+  return err.statusCode === 429 || err.statusCode === 503 ||
+    ['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(err.code ?? '')
+}
+
+/** A node key belongs to the router. A rejected key or a malformed response
+ *  is a gateway error, while validation and capacity errors concern the caller. */
+function chatFailure(err: RouterError) {
+  const status = err.statusCode ?? 0
+  if ([400, 413, 422].includes(status)) {
+    return { status, type: 'invalid_request_error', message: 'Chat server rejected the request' }
+  }
+  if (status === 429 || status === 503) {
+    const value = err.retryAfter
+    const retryAfter = typeof value === 'string' && (/^\d+$/.test(value) || new Date(value).toUTCString() === value) ? value : undefined
+    return { status, type: status === 429 ? 'rate_limit_error' : 'server_error', message: 'Chat server busy', retryAfter }
+  }
+  return { status: 502, type: 'server_error', message: 'Upstream chat request failed' }
+}
+
+function sendChatFailure(res: Response, endpoint: string, error: ReturnType<typeof chatFailure>): void {
+  const { status, type, message, retryAfter } = error
+  if (retryAfter) res.setHeader('Retry-After', retryAfter)
+  res.status(status).json({ error: isNativeGeneration(endpoint) ? message : { message, type } })
+}
+
+// Check each fallback only when the previous attempt finishes. A probe or an
+// admin action can change the inventory while we wait for the first server.
+function* availableCandidates(candidates: RoutingCandidate[], discovery: DiscoveryManager) {
+  for (const [index, candidate] of candidates.entries()) {
+    if (index === 0 || discovery.isModelAvailable(candidate.nodeHost, candidate.modelInfo)) {
+      yield { index, candidate }
+    }
+  }
 }
 
 export interface StreamingRequestOptions {
   requestId: string
   reqBody: Record<string, unknown>
-  candidate: RoutingCandidate
+  candidates: RoutingCandidate[]
   endpoint: string
   forwardContentType?: boolean
   sseTerminator?: boolean
@@ -554,7 +604,7 @@ export async function handleStreamingRequest(
   const {
     requestId,
     reqBody,
-    candidate,
+    candidates,
     endpoint,
     forwardContentType = false,
     sseTerminator = false,
@@ -565,36 +615,11 @@ export async function handleStreamingRequest(
     signal,
   } = opts
 
-  const { nodeHost, modelName } = candidate
-
-  if (!nodeHost || !modelName) {
-    logger.error({ requestId, endpoint }, 'Missing streaming candidate')
-    requestHistoryManager.finishRequest(requestId, {
-      status: 'failed',
-      responseStatus: 503,
-      error: 'No suitable models available',
-    })
-    res.status(503).json({ error: 'No suitable models available' })
-    return
-  }
-
-  if (signal?.aborted) {
-    requestHistoryManager.finishRequest(requestId, {
-      status: 'aborted',
-      responseStatus: 0,
-      abortReason: 'client_disconnect',
-      failureCategory: 'client_abort',
-      retryHint: 'no_retry',
-    })
-    return
-  }
-
-  const abortController = new AbortController()
-  const onClientClose = () => abortController.abort()
-  const removeExternalAbortListener = bindAbortSignal(signal, abortController)
-  res.once('close', onClientClose)
-
-  try {
+  const available = availableCandidates(candidates, discoveryManager)
+  let current = available.next()
+  while (!current.done) {
+    const { index, candidate } = current.value
+    const { nodeHost, modelName } = candidate
     if (signal?.aborted) {
       requestHistoryManager.finishRequest(requestId, {
         status: 'aborted',
@@ -613,6 +638,8 @@ export async function handleStreamingRequest(
     } catch {
       logger.warn({ requestId, nodeHost }, 'Node capacity exceeded')
       requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'capacity' })
+      current = available.next()
+      if (!current.done) continue
       requestHistoryManager.finishRequest(requestId, {
         status: 'failed',
         responseStatus: 429,
@@ -623,12 +650,6 @@ export async function handleStreamingRequest(
       res.status(429).json({ error: 'Node at capacity' })
       return
     }
-    const outgoing = prepareDispatch(discoveryManager, candidate, reqBody, endpoint)
-    const apiKey = discoveryManager.getCloudApiKey(nodeHost)
-    const useRaw = outgoing === reqBody && opts.rawBody != null && canForwardRaw(reqBody, modelName, endpoint)
-    const bodyPayload = useRaw
-      ? opts.rawBody!
-      : JSON.stringify(await sanitizeMessages({ ...outgoing, model: modelName }, endpoint))
     const startTime = Date.now()
     let modelLoadMs = 0
     // Streaming telemetry, from either wire format:
@@ -641,44 +662,28 @@ export async function handleStreamingRequest(
     let streamEvalDurMs = 0
     let contentChars = 0
 
-    // Parse one raw line: forward it as-is, record timings/eval stats for
-    // metrics, and rewrite the model field when the upstream renames it.
-    const processStreamLine = (raw: string): { line: string; parsed: Record<string, unknown> | null } => {
-      const trimmed = raw.trim()
-      if (!trimmed) return { line: raw, parsed: null }
-      try {
-        let parsed = parseStreamLine(trimmed)
-        if (!parsed) return { line: raw, parsed: null }
-        if (parsed.error || parsed.type === 'error' || parsed.type === 'response.failed') {
-          const error = parsed.error ?? (parsed.response as Record<string, unknown>)?.error
-          const message = typeof error === 'string' ? error : (error as Record<string, unknown>)?.message
-          streamError = new Error(typeof message === 'string' ? message : 'Upstream stream failed')
-        }
-        const deltaText = streamDeltaText(parsed)
-        if (deltaText) {
-          if (!firstChunkMs) firstChunkMs = Math.max(1, Date.now() - startTime)
-          contentChars += deltaText.length
-        }
-        // Only inspect usage-bearing events, not every streamed token.
-        if (parsed.done || parsed.usage || parsed.type === 'response.completed') {
-          const stats = parsed.type === 'response.completed' ? parsed.response as Record<string, unknown> : parsed
-          const usage = stats?.usage as Record<string, unknown> | undefined
-          const tokens = stats?.eval_count ?? usage?.completion_tokens ?? usage?.output_tokens
-          if (typeof tokens === 'number' && tokens > 0) streamEvalCount = tokens
-          prompt = promptUsage(stats) ?? prompt
-          modelLoadMs = extractLoadDurationMs(stats) || modelLoadMs
-          streamEvalDurMs = extractEvalDurationMs(stats) || streamEvalDurMs
-        }
-        let line = raw
-        if (modelName && parsed.model !== modelName) {
-          parsed = { ...parsed, model: modelName }
-          const encoded = JSON.stringify(parsed)
-          line = trimmed.startsWith('data:') ? `data: ${encoded}` : encoded
-        }
-        return { line, parsed }
-      } catch {
-        return { line: raw, parsed: null }
+    const observe = (parsed: Record<string, unknown>) => {
+      if (parsed.error || parsed.type === 'error' || parsed.type === 'response.failed') {
+        const error = parsed.error ?? (parsed.response as Record<string, unknown>)?.error
+        const message = typeof error === 'string' ? error : (error as Record<string, unknown>)?.message
+        streamError = new Error(typeof message === 'string' ? message : 'Upstream stream failed')
       }
+      const deltaText = streamDeltaText(parsed)
+      if (deltaText) {
+        if (!firstChunkMs) firstChunkMs = Math.max(1, Date.now() - startTime)
+        contentChars += deltaText.length
+      }
+      // Only inspect usage-bearing events, not every streamed token.
+      if (parsed.done || parsed.usage || parsed.type === 'response.completed') {
+        const stats = parsed.type === 'response.completed' ? parsed.response as Record<string, unknown> : parsed
+        const usage = stats?.usage as Record<string, unknown> | undefined
+        const tokens = stats?.eval_count ?? usage?.completion_tokens ?? usage?.output_tokens
+        if (typeof tokens === 'number' && tokens > 0) streamEvalCount = tokens
+        prompt = promptUsage(stats) ?? prompt
+        modelLoadMs = extractLoadDurationMs(stats) || modelLoadMs
+        streamEvalDurMs = extractEvalDurationMs(stats) || streamEvalDurMs
+      }
+      requestHistoryManager.applyStreamingEvent(requestId, parsed)
     }
 
     try {
@@ -686,36 +691,19 @@ export async function handleStreamingRequest(
         nodeHost,
         modelName,
         status: 'waiting',
-        attemptReason: 'first_try',
+        attemptReason: index === 0 ? 'first_try' : 'fallback_error',
       })
 
-      const resp = await request(`${nodeHost}${endpoint}`, {
-        method: 'POST',
-        headers: buildHeaders(apiKey),
-        body: bodyPayload,
-        headersTimeout: inferenceTimeout(res),
-        bodyTimeout: inferenceTimeout(res),
-        signal: abortController.signal,
-      })
+      const dispatch = await prepareDispatch(discoveryManager, candidate, reqBody, endpoint, opts.rawBody)
+      const resp = await sendInference(dispatch, inferenceTimeout(res), signal)
 
-      if (resp.statusCode === 503) {
-        await resp.body.dump()
-        throw new Error('Node busy')
-      }
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        let detail = ''
-        try {
-          detail = await resp.body.text()
-        } catch {
-          /* ignore */
-        }
-        throw Object.assign(
-          new Error(`HTTP ${resp.statusCode}${detail ? ': ' + detail : ''}`),
-          { statusCode: resp.statusCode },
-        )
-      }
-
-      if (forwardContentType) {
+      const native = isNativeGeneration(endpoint)
+      const chatStream = dispatch.openai ? new OpenAIChatStream(candidate.modelInfo, endpoint, observe, reqBody.n) : null
+      if (chatStream && native) {
+        res.setHeader('Content-Type', 'application/x-ndjson')
+      } else if (sseTerminator) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+      } else if (forwardContentType) {
         const ct = resp.headers['content-type']
         if (ct) res.setHeader('Content-Type', ct as string)
       } else {
@@ -724,40 +712,49 @@ export async function handleStreamingRequest(
       res.setHeader('Cache-Control', 'no-cache')
       res.setHeader('X-Accel-Buffering', 'no')
 
-      let lineBuffer = ''
-      const captureTransform = new Transform({
-        transform(chunk: Buffer, _encoding, callback) {
-          lineBuffer += chunk.toString('utf-8')
-          let nl = lineBuffer.indexOf('\n')
-          const outputLines: string[] = []
-          while (nl !== -1) {
-            const line = lineBuffer.slice(0, nl)
-            lineBuffer = lineBuffer.slice(nl + 1)
-            const { line: processed, parsed } = processStreamLine(line)
-            if (parsed) {
-              requestHistoryManager.applyStreamingEvent(requestId, parsed)
+      const decoder = new StringDecoder('utf8')
+      const renderLine = (line: string, separator: string) => {
+        if (chatStream) return chatStream.push(line)
+        const parsed = parseStreamLine(line)
+        if (!parsed) return line + separator
+        observe(parsed)
+        if (parsed.model === modelName) return line + separator
+        const data = JSON.stringify({ ...parsed, model: modelName })
+        return (line.trimStart().startsWith('data:') ? 'data: ' : '') + data + separator
+      }
+      // Read the upstream inside the generator. A socket failure must leave
+      // the client connection writable long enough to send a protocol error.
+      async function* renderStream() {
+        let lineBuffer = ''
+        try {
+          for await (const chunk of resp.body) {
+            lineBuffer += decoder.write(chunk)
+            let nl = lineBuffer.indexOf('\n')
+            const outputLines: string[] = []
+            while (nl !== -1) {
+              const line = lineBuffer.slice(0, nl)
+              lineBuffer = lineBuffer.slice(nl + 1)
+              outputLines.push(renderLine(line, '\n'))
+              nl = lineBuffer.indexOf('\n')
             }
-            outputLines.push(processed + '\n')
-            nl = lineBuffer.indexOf('\n')
+            const output = outputLines.join('')
+            if (output) yield output
+            if (chatStream?.done) return
           }
-          callback(null, outputLines.join(''))
-        },
-        flush(callback) {
-          const trimmed = lineBuffer.trim()
-          if (trimmed) {
-            const { line: processed, parsed } = processStreamLine(lineBuffer)
-            if (parsed) {
-              requestHistoryManager.applyStreamingEvent(requestId, parsed)
-            }
-            callback(null, processed)
-            return
-          }
-          callback(null, lineBuffer)
-        },
-      })
-      await pipeline(resp.body, captureTransform, res)
+        } catch (error) {
+          if (!chatStream || signal?.aborted) throw error
+          yield chatStream.fail()
+          return
+        }
+        lineBuffer += decoder.end()
+        const last = lineBuffer ? renderLine(lineBuffer, '') : ''
+        const output = last + (chatStream?.push(null) ?? '')
+        if (output) yield output
+      }
+      await pipeline(renderStream(), res)
       // An upstream may report a failure after it has sent HTTP 200. Forward
       // the entire stream but never learn throughput from a partial response.
+      if (chatStream?.error) throw chatStream.error
       if (streamError) throw streamError
 
       const latency = Date.now() - startTime
@@ -782,12 +779,14 @@ export async function handleStreamingRequest(
       requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'success', latency })
       requestHistoryManager.finishRequest(requestId, { status: 'success', responseStatus: 200, latency, nodeHost, modelName, tokensGenerated, tokensPrompt: prompt?.count, modelLoadMs })
       requestHistoryManager.finalizeStreamingResponse(requestId)
-      maybeRefreshCloudUsage(apiKey)
+      if (!dispatch.openai) maybeRefreshCloudUsage(dispatch.apiKey)
       logger.info({ requestId, nodeHost, modelName, endpoint, latency }, 'Streaming request successful')
+      return
     } catch (err) {
       const typedErr = err as RouterError
+      const chat = isChatEndpoint(endpoint)
       const clientDisconnected =
-        isAbortError(typedErr) ||
+        signal?.aborted || (!chat && isAbortError(typedErr)) ||
         typedErr?.code === 'ERR_STREAM_DESTROYED' ||
         (res.destroyed && !res.writableFinished)
       const latency = Date.now() - startTime
@@ -800,25 +799,30 @@ export async function handleStreamingRequest(
         return
       }
 
-      discoveryManager.recordModelFailure(nodeHost, modelName, typedErr as NodeJS.ErrnoException)
+      const { failureCategory, retryHint } = categorizeFailure(typedErr)
+      if (failureCategory !== 'invalid_request') discoveryManager.recordModelFailure(nodeHost, modelName, typedErr as NodeJS.ErrnoException)
       requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'failed', latency, error: typedErr.message })
 
-      const { failureCategory, retryHint } = categorizeFailure(typedErr)
-      const responseStatus = res.headersSent ? res.statusCode : 503
+      if (!res.headersSent && !signal?.aborted && canRetryChat(typedErr)) {
+        current = available.next()
+        if (!current.done) continue
+      }
+      const failure = chat ? chatFailure(typedErr) : undefined
+      const responseStatus = res.headersSent ? res.statusCode : failure?.status ?? 503
       logger.error({ requestId, nodeHost, modelName, endpoint, err: typedErr.message }, 'Streaming request failed')
-      requestHistoryManager.finishRequest(requestId, { status: 'failed', responseStatus, latency, failureCategory, retryHint, nodeHost, modelName, error: typedErr.message, modelLoadMs })
+      requestHistoryManager.finishRequest(requestId, { status: 'failed', responseStatus, latency, failureCategory,
+        retryHint: chat && !canRetryChat(typedErr) ? 'no_retry' : retryHint, nodeHost, modelName, error: typedErr.message, modelLoadMs })
       if (!res.headersSent) {
-        res.status(503).json({ error: typedErr.message })
+        if (failure) sendChatFailure(res, endpoint, failure)
+        else res.status(503).json({ error: typedErr.message })
       } else if (!res.writableEnded) {
         if (sseTerminator) res.write('data: [DONE]\n\n')
         res.end()
       }
+      return
     } finally {
       loadManager.decrementLoad(nodeHost)
     }
-  } finally {
-    removeExternalAbortListener()
-    res.off('close', onClientClose)
   }
 }
 
@@ -852,6 +856,7 @@ export async function tryCandidatesWithRetry(opts: TryCandidatesOptions): Promis
     responseStatus: number; error: string; failureCategory: string
     retryHint: string; nodeHost: string; modelName: string
     criteriaError?: string
+    chatError?: ReturnType<typeof chatFailure>
   } | null = null
 
   if (signal?.aborted) {
@@ -859,12 +864,12 @@ export async function tryCandidatesWithRetry(opts: TryCandidatesOptions): Promis
     return true
   }
 
-  for (let index = 0; index < candidates.length; index += 1) {
+  for (const { index, candidate } of availableCandidates(candidates, discoveryManager)) {
     if (signal?.aborted) {
       requestHistoryManager.finishRequest(requestId, { status: 'aborted', responseStatus: 0, abortReason: 'client_disconnect', failureCategory: 'client_abort', retryHint: 'no_retry' })
       return true
     }
-    const { nodeHost, modelName, plan } = candidates[index]
+    const { nodeHost, modelName, plan } = candidate
 
     try {
       loadManager.incrementLoad(nodeHost)
@@ -874,21 +879,21 @@ export async function tryCandidatesWithRetry(opts: TryCandidatesOptions): Promis
       logger.debug({ requestId, nodeHost }, 'Node capacity exceeded, trying next')
       continue
     }
-    const apiKey = discoveryManager.getCloudApiKey(nodeHost)
     const startTime = Date.now()
 
     try {
       requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'waiting', attemptReason: index === 0 ? 'first_try' : 'fallback_error' })
 
-      const outgoing = prepareDispatch(discoveryManager, candidates[index], reqBody, endpoint)
-      const options = { signal, apiKey, rawBody: outgoing === reqBody ? rawBody : null, timeout: inferenceTimeout(res) }
-      let result = await forwardRequest(nodeHost, modelName, outgoing, endpoint, options)
+      const dispatch = await prepareDispatch(discoveryManager, candidate, reqBody, endpoint, rawBody)
+      const forward = async () => (await sendInference(dispatch, inferenceTimeout(res), signal)).body.json()
+      let result = await forward()
+      if (dispatch.openai) result = fromChatCompletion(result, endpoint, candidate.modelInfo)
       let modelLoadMs = extractLoadDurationMs(result)
 
-      if (isLoadOnlyResponse(result)) {
+      if (!dispatch.openai && isLoadOnlyResponse(result)) {
         logger.info({ requestId, nodeHost, modelName }, 'Load-only response, retrying')
         requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'waiting', attemptReason: 'load_retry' })
-        result = await forwardRequest(nodeHost, modelName, outgoing, endpoint, options)
+        result = await forward()
         modelLoadMs = extractLoadDurationMs(result) || modelLoadMs
       }
 
@@ -905,23 +910,27 @@ export async function tryCandidatesWithRetry(opts: TryCandidatesOptions): Promis
       })
       requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'success', latency })
       requestHistoryManager.finishRequest(requestId, { status: 'success', responseStatus: 200, latency, nodeHost, modelName, tokensGenerated, tokensPrompt: prompt?.count, modelLoadMs })
-      maybeRefreshCloudUsage(apiKey)
+      if (!dispatch.openai) maybeRefreshCloudUsage(dispatch.apiKey)
       logger.info({ requestId, nodeHost, modelName, latency }, successLog ?? `${endpoint} successful`)
       res.json(result)
       return true
     } catch (err) {
-      const typedErr = err as RouterError
-      if (isAbortError(typedErr) || signal?.aborted) {
+      const chat = isChatEndpoint(endpoint)
+      const typedErr = chat && err instanceof SyntaxError
+        ? new Error('Invalid JSON from chat server') as RouterError : err as RouterError
+      if (signal?.aborted || (!chat && isAbortError(typedErr))) {
         const latency = Date.now() - startTime
         requestHistoryManager.recordAttempt(requestId, { nodeHost, modelName, status: 'aborted', latency, attemptReason: index === 0 ? 'first_try' : 'fallback_error' })
         requestHistoryManager.finishRequest(requestId, { status: 'aborted', responseStatus: 0, latency, abortReason: 'client_disconnect', failureCategory: 'client_abort', retryHint: 'no_retry', nodeHost, modelName })
         return true
       }
       const { failureCategory, retryHint } = categorizeFailure(typedErr)
-      const responseStatus = typeof typedErr?.statusCode === 'number' ? typedErr.statusCode : 503
+      const chatError = chat ? chatFailure(typedErr) : undefined
+      const responseStatus = chatError?.status ?? typedErr?.statusCode ?? 503
       const latency = Date.now() - startTime
-      logger.warn({ requestId, nodeHost, modelName, err: typedErr.message }, failureLog ?? `${endpoint} failed, trying next`)
-      discoveryManager.recordModelFailure(nodeHost, modelName, typedErr as NodeJS.ErrnoException)
+      const replayUnsafe = chat && !canRetryChat(typedErr)
+      logger.warn({ requestId, nodeHost, modelName, err: typedErr.message }, replayUnsafe ? 'Chat request failed' : failureLog ?? `${endpoint} failed, trying next`)
+      if (failureCategory !== 'invalid_request') discoveryManager.recordModelFailure(nodeHost, modelName, typedErr as NodeJS.ErrnoException)
       // The cap error is deterministic per (body, model) — recording it here
       // means the NEXT request of this size routes correctly on first try.
       const detail = endpoint === '/v1/systemone' ? upstreamErrorMessage(typedErr) : ''
@@ -932,7 +941,11 @@ export async function tryCandidatesWithRetry(opts: TryCandidatesOptions): Promis
       // Too many criteria is deterministic for this body — classify it like the router-side CRITERIA_LIMIT.
       lastFailure = criteriaError
         ? { responseStatus, error: typedErr.message, failureCategory: 'invalid_request', retryHint: 'no_retry', nodeHost, modelName, criteriaError }
-        : { responseStatus, error: typedErr.message, failureCategory, retryHint, nodeHost, modelName }
+        : { responseStatus, error: typedErr.message, failureCategory, retryHint, nodeHost, modelName, chatError }
+      if (replayUnsafe) {
+        lastFailure.retryHint = 'no_retry'
+        break
+      }
     } finally {
       loadManager.decrementLoad(nodeHost)
     }
@@ -940,6 +953,10 @@ export async function tryCandidatesWithRetry(opts: TryCandidatesOptions): Promis
 
   if (lastFailure) {
     requestHistoryManager.finishRequest(requestId, { status: 'failed', responseStatus: lastFailure.responseStatus, error: lastFailure.error, failureCategory: lastFailure.failureCategory, retryHint: lastFailure.retryHint, modelName: lastFailure.modelName, nodeHost: lastFailure.nodeHost })
+    if (lastFailure.chatError && !res.headersSent) {
+      sendChatFailure(res, endpoint, lastFailure.chatError)
+      return true
+    }
     if (lastFailure.criteriaError && !res.headersSent) {
       res.status(400).json({ error: lastFailure.criteriaError })
       return true

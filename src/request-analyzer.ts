@@ -25,6 +25,7 @@ export interface AnalysisResult {
   hasCodeSignals: boolean
   messageCount: number
   native?: boolean
+  requiresOllama?: boolean
   explicitContext?: number
   contextTokens?: number
   customTemplate?: boolean

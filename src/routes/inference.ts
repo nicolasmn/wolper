@@ -95,7 +95,9 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
       const requestId = makeRequestId()
       const controller = new AbortController()
       const { signal } = controller
-      const onClose = () => controller.abort()
+      // Express also emits close on a normally completed response. Only a
+      // premature close should cancel work or override a stream failure.
+      const onClose = () => { if (!res.writableFinished) controller.abort() }
       res.once('close', onClose)
 
       try {
@@ -109,18 +111,25 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
 
         // Decision requests must always validate capability and criteria limits.
         const cached = native || task === 'systemone' ? null :
-          requestRouter.peekCachedRouting?.(reqBody) ?? requestRouter.peekSignalCache?.(reqBody)
+          requestRouter.peekCachedRouting?.(reqBody, task) ?? requestRouter.peekSignalCache?.(reqBody, task)
         const endpointType = task === 'messages' ? 'chat' : task
-        const analysis = cached ? undefined : requestRouter.analyzeRequest(reqBody, endpointType)
+        const analysis = cached ? undefined : requestRouter.analyzeRequest(reqBody, task)
         if (analysis && task !== 'systemone' && task !== 'embeddings') {
           analysis.native = native
-          if (native) analysis.isStreaming = reqBody.stream !== false
+          if (native) {
+            analysis.isStreaming = reqBody.stream !== false
+            // Empty requests control residency. Raw prompts, templates, token
+            // contexts and infill have no chat-completions equivalent.
+            analysis.requiresOllama = task === 'generate'
+              ? !reqBody.prompt || !!(reqBody.raw || reqBody.template || reqBody.suffix || analysis.contextTokens)
+              : !Array.isArray(reqBody.messages) || !reqBody.messages.length
+          }
         }
         history.startRequest({ requestId, endpointType, reqBody, analysis: analysis ?? {}, skipCapture: !!cached })
         history.registerAbortController(requestId, controller)
 
         const candidates = cached ?? await selectCandidatesOrHandleError({
-          requestId, reqBody, taskType: task, res, requestHistoryManager: history, logger, selectionErrorMessage,
+          requestId, reqBody, taskType: task, res, requestHistoryManager: history, logger, selectionErrorMessage, signal,
           selectFn: body => requestRouter[route.select](body, signal, undefined, analysis),
         })
         if (!candidates) return
@@ -129,9 +138,8 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
         const context = { ...deps, requestId, reqBody, endpoint, res, rawBody: raw }
         if (route.stream && (route.stream === 'ndjson' ? reqBody.stream !== false : reqBody.stream)) {
           await handleStreamingRequest({
-            ...context, candidate: candidates[0],
-            // Native streams follow the downstream socket's lifetime.
-            signal: native ? undefined : signal, forwardContentType: route.stream !== 'sse',
+            ...context, candidates,
+            signal, forwardContentType: route.stream !== 'sse',
             sseTerminator: route.stream === 'sse',
           })
           return
@@ -148,7 +156,6 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
             finishAborted(history, requestId)
             return
           }
-          history.finishRequest(requestId, { status: 'failed', responseStatus: 503, error: 'All models failed' })
           logger.error({ requestId }, `All ${endpoint} models failed`)
         }
         if (!res.headersSent) res.status(503).json({ error: native ? 'All models failed' : 'All upstream nodes failed' })
@@ -166,6 +173,12 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
       } finally {
         res.off('close', onClose)
         history.unregisterAbortController(requestId)
+        // An admin can stop the request while waiting for wake or upstream
+        // headers, before a streaming pipeline owns the client connection.
+        if (signal.aborted && !res.destroyed && !res.headersSent) {
+          const message = 'Request cancelled'
+          res.status(499).json({ error: native ? message : { message, type: 'request_cancelled' } })
+        }
       }
     })
   }

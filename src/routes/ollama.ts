@@ -9,27 +9,11 @@ import pino from 'pino'
 import type { Application, Request, Response } from 'express'
 import { VIRTUAL_MODELS, type RequestRouter } from '../request-router.js'
 import type { DiscoveryManager } from '../discovery-manager.js'
-import { resolveModelName, type ModelInfo } from '../models.js'
+import { isReachableOllama, resolveModelName } from '../models.js'
+import { aggregateModels } from '../routing-state.js'
 import { inferenceTimeout, readJsonBody } from './request-helpers.js'
 
 const logger = pino()
-
-function aggregateModels(
-  discoveryManager: DiscoveryManager,
-): Map<string, { modelInfo: ModelInfo; nodeHost: string }> {
-  const deduped = new Map<string, { modelInfo: ModelInfo; nodeHost: string }>()
-  for (const [nodeHost, node] of discoveryManager.getNodes()) {
-    // Include offline (sleeping) nodes — their known models are still
-    // theoretically available and get woken via WoL before routing.
-    for (const [name, modelInfo] of node.models) {
-      const existing = deduped.get(name)
-      if (!existing || modelInfo.lastSeen > existing.modelInfo.lastSeen) {
-        deduped.set(name, { modelInfo, nodeHost })
-      }
-    }
-  }
-  return deduped
-}
 
 export function setupOllamaRoutes(
   app: Application,
@@ -40,7 +24,7 @@ export function setupOllamaRoutes(
     const models: unknown[] = []
     const now = new Date().toISOString()
 
-    for (const [name, { modelInfo }] of aggregateModels(discoveryManager)) {
+    for (const [name, { modelInfo, capabilities }] of aggregateModels(discoveryManager.getNodes().values())) {
       const modifiedAt = modelInfo.lastSeen
         ? new Date(modelInfo.lastSeen).toISOString()
         : now
@@ -58,8 +42,8 @@ export function setupOllamaRoutes(
             ? `${modelInfo.profile.parameters.toFixed(1)}B`
             : '',
           quantization_level: '',
-          format: 'gguf',
-          capabilities: modelInfo.profile.capabilityList,
+          format: modelInfo.upstreamId ? '' : 'gguf',
+          capabilities: [...capabilities],
         },
       })
     }
@@ -124,8 +108,8 @@ export function setupOllamaRoutes(
       })
     }
 
-    const allModels = aggregateModels(discoveryManager)
-    const resolvedName = resolveModelName(name, allModels.keys())
+    const allModels = aggregateModels(discoveryManager.getNodes().values())
+    const resolvedName = discoveryManager.isKnownOpenAIModel(name) ? name : resolveModelName(name, allModels.keys())
     const entry = allModels.get(resolvedName)
     if (!entry) {
       return res.status(404).json({ error: `model '${name}' not found` })
@@ -134,7 +118,7 @@ export function setupOllamaRoutes(
     const { profile, family } = entry.modelInfo
 
     // Build capabilities: Ollama convention is "completion" for all non-embedding models
-    const capSet = new Set(profile.capabilities)
+    const capSet = entry.capabilities
     if (!profile.isEmbedding && !capSet.has('completion')) {
       capSet.add('completion')
     }
@@ -147,9 +131,9 @@ export function setupOllamaRoutes(
         modelInfo[`${profile.architecture}.embedding_length`] =
           profile.embeddingDim
       }
-      if (profile.contextLength > 0) {
+      if (entry.contextLength > 0) {
         modelInfo[`${profile.architecture}.context_length`] =
-          profile.contextLength
+          entry.contextLength
       }
     }
     if (profile.parameters > 0) {
@@ -168,7 +152,7 @@ export function setupOllamaRoutes(
       template: '',
       details: {
         parent_model: '',
-        format: 'gguf',
+        format: entry.modelInfo.upstreamId ? '' : 'gguf',
         family: family ?? '',
         families: family ? [family] : [],
         parameter_size: parameterSize,
@@ -181,13 +165,16 @@ export function setupOllamaRoutes(
   })
 
   app.get('/api/ps', async (_req, res) => {
-    const reachableNodes = [...discoveryManager.getNodes().entries()]
-      .filter(([, node]) => node.reachable)
-      .map(([nodeHost]) => nodeHost)
+    const reachableNodes = [...discoveryManager.getNodes().values()].filter(node => node.reachable)
 
     const results = await Promise.allSettled(
-      reachableNodes.map(async (nodeHost) => {
-        const resp = await request(`${nodeHost}/api/ps`, {
+      reachableNodes.map(async node => {
+        if (node.provider === 'openai') {
+          return node.loaded?.models.map(m => ({
+            name: m.name, model: m.name, size: m.size, size_vram: m.sizeVram, context_length: m.contextLength,
+          })) ?? []
+        }
+        const resp = await request(`${node.host}/api/ps`, {
           headersTimeout: 5000,
           bodyTimeout: 5000,
         })
@@ -217,7 +204,7 @@ export function setupOllamaRoutes(
 
   app.get('/api/version', async (_req, res) => {
     for (const [nodeHost, node] of discoveryManager.getNodes()) {
-      if (!node.reachable) continue
+      if (!isReachableOllama(node)) continue
       try {
         const resp = await request(`${nodeHost}/api/version`, {
           headersTimeout: 3000,
@@ -350,7 +337,7 @@ function virtualCapabilities(name: string): string[] {
 
 function firstReachableNode(discoveryManager: DiscoveryManager): string | null {
   for (const [nodeHost, node] of discoveryManager.getNodes()) {
-    if (node.reachable) return nodeHost
+    if (isReachableOllama(node)) return nodeHost
   }
   return null
 }
@@ -361,11 +348,12 @@ function findNodeForModel(
 ): { nodeHost: string; resolvedName: string } | null {
   const knownNames = new Set<string>()
   for (const [, node] of discoveryManager.getNodes()) {
+    if (node.provider === 'openai') continue
     for (const name of node.models.keys()) knownNames.add(name)
   }
   const resolvedName = resolveModelName(modelName, knownNames)
   for (const [nodeHost, node] of discoveryManager.getNodes()) {
-    if (!node.reachable) continue
+    if (!isReachableOllama(node)) continue
     if (node.models.has(resolvedName)) return { nodeHost, resolvedName }
   }
   return null

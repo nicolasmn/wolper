@@ -1,6 +1,15 @@
-# Ollama Router
+<h1 align="center">WoLper</h1>
+<p align="center"><strong>One endpoint. Smarter routing for local AI.</strong></p>
 
-Use one URL for multiple Ollama nodes. The router discovers installed models, selects a host that can serve the request, and tracks load and request history in a live dashboard.
+Point your clients at WoLper to use **Ollama and OpenAI-compatible servers** together. WoLper discovers models, checks which machines have them loaded and routes requests based on capabilities and current load. If the only suitable machine is asleep, WoLper can [wake it on demand](#waking-a-sleeping-host). The live dashboard shows where each request went and why.
+
+## Why WoLper?
+
+In Bavarian folklore, the [Wolpertinger](https://www.iamexpat.de/lifestyle/lifestyle-news/german-folklore-wolpertinger) is a woodland creature assembled from spare parts. It seemed a fitting namesake for a router that brings different inference servers together on a Raspberry Pi.
+
+The **WoL** in WoLper stands for **Wake-on-LAN**. When only a sleeping machine can handle a request, WoLper sends it a [magic packet](src/network.ts) containing six bytes of `FF` followed by the machine’s MAC address sixteen times.
+
+Apparently, even in networking, the trick to waking someone up is to keep saying their name.
 
 ## Quick start
 
@@ -12,7 +21,7 @@ npm run build
 npm start
 ```
 
-Open the dashboard at <http://localhost:8000/>. To use specific nodes, set `OLLAMA_NODES` to a comma-separated list such as `localhost:11434,10.0.0.12:11434`. The [example environment](.env.example) covers discovery, memory, timeouts, persistence and cloud credentials.
+Open the dashboard at <http://localhost:8000/>. To use specific Ollama nodes, set `OLLAMA_NODES` to a comma-separated list such as `localhost:11434,10.0.0.12:11434`. For [Unsloth Studio or other OpenAI-compatible servers](#unsloth-studio-and-other-openai-compatible-nodes), set `OPENAI_NODES`. The [example environment](.env.example) covers discovery, memory, timeouts, persistence and cloud credentials.
 
 ## Send a request
 
@@ -24,9 +33,61 @@ curl http://localhost:8000/v1/chat/completions \
   -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-List models with `GET /v1/models` or `GET /api/tags`. Choose a pulled model by name, or use `auto`, `auto-fast`, `auto-think`, or `auto-local`. Use `auto-local` to exclude cloud hosts when cloud routing is configured. Unknown names return 404 by default. Send typed decision requests to `POST /v1/systemone`.
+List models with `GET /v1/models` or `GET /api/tags`. Choose a listed model by name, or use `auto`, `auto-fast`, `auto-think`, or `auto-local`. Use `auto-local` to exclude cloud hosts when cloud routing is configured. Unknown names return 404 by default. Send typed decision requests to `POST /v1/systemone`.
 
-Streaming uses one selected host. Non-streaming inference can retry another eligible host. The router also accepts stateless Responses requests and audio requests. See the [registered routes](src/app.ts) and [HTTP examples in the test suite](tests/pass-through-routes.test.ts).
+The router can try another eligible host if a connection fails or a server reports it is busy before streaming starts. Once a stream begins it stays on that host. The router also accepts stateless Responses requests and audio requests on Ollama nodes. See the [registered routes](src/app.ts) and [HTTP examples in the test suite](tests/pass-through-routes.test.ts).
+
+## Unsloth Studio and other OpenAI-compatible nodes
+
+Set `OPENAI_NODES` for trusted servers that provide [model listing](https://developers.openai.com/api/reference/resources/models/methods/list) and [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create). Use the base URL with or without a trailing `/v1`. When either node list is configured, automatic Ollama discovery defaults to off. Set `AUTO_DISCOVER=true` to scan for additional Ollama hosts. OpenAI-compatible nodes always require explicit configuration.
+
+```dotenv
+OLLAMA_NODES=http://localhost:11434
+OPENAI_NODES=http://localhost:8888/v1,http://localhost:1234
+```
+
+These addresses are resolved on the router. If the router runs on a Pi and Studio runs on a Mac, use the Mac's private address for Studio. For authenticated servers, use a JSON array in the environment file. Set `STUDIO_API_KEY` separately in the router's environment. Replace the example URL and `org/model` with the server address and exact ID returned by Studio's `GET /v1/models`, then restart the router.
+
+```dotenv
+OPENAI_NODES='[{"url":"https://studio.example.com/v1","apiKeyEnv":"STUDIO_API_KEY","models":{"studio":"org/model"}}]'
+```
+
+- `apiKeyEnv` names the variable holding this server's bearer key. The router uses it for discovery and inference. Keep the router and its admin routes behind access controls. Anyone who can reach inference can use the configured credentials indirectly. Use a protected connection to Studio and review [Studio's LAN settings](https://unsloth.ai/docs/basics/lan). Disable server-side tools unless needed.
+- `models` is an allowlist mapping public names to upstream IDs. Omit it to use the IDs directly. A shared public name enables load balancing and failover. Use distinct names to pin models to different machines. The router treats these nodes as local for `auto-local`.
+- An exact chat alias such as `studio` takes precedence over `studio:latest` even while the alias is unloaded. Request `studio:latest` explicitly to select that Ollama tag. Ollama-only requests such as raw generation resolve tags independently.
+- To declare capabilities, use a mapping like `"studio":{"id":"org/model","capabilities":["vision","tools","thinking"],"contextLength":8192}`. List only capabilities the model and server support. An explicit list applies to named requests too. Use `"capabilities":[]` for text-only chat. With no capability metadata, automatic selection assumes basic chat and named requests can still use unadvertised features when no matching replica is known.
+- The router skips non-chat tasks and [models explicitly marked unloaded by Studio](https://github.com/unslothai/unsloth/blob/245ef037383a654fec32e23b317e027d591595a0/studio/backend/routes/inference.py#L41819-L41866). Load the desired model in Studio first.
+
+Point OpenAI clients at the router's `/v1` base URL and Ollama clients at its root URL. The examples below run on the router. From another machine, replace `localhost:8000` with the router's address. Check that `studio` appears in both model lists before sending a prompt.
+
+OpenAI clients receive server-sent events with `"stream":true`. [Ollama chat](https://docs.ollama.com/api/chat) streams newline-delimited JSON by default. Set `"stream":false` on either route for one JSON response.
+
+```sh
+curl -sS http://localhost:8000/v1/models
+curl -sS http://localhost:8000/api/tags
+
+curl -N http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"studio","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
+
+curl -N http://localhost:8000/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"studio","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+The router translates chat messages, images, function calls, JSON formats, thinking settings, log probabilities and common sampling options. Positive `num_predict` values become `max_tokens`. Ordinary `/api/generate` prompts become chat messages. Raw prompts, custom templates, infill, token contexts, load/unload, embeddings and model management require Ollama. Ollama runner settings such as `keep_alive` and `num_ctx` cannot change the remote server's runtime. Token counts are included when the server supplies usage.
+
+For [Ollama tool follow-ups](https://docs.ollama.com/capabilities/tool-calling#tool-calling-with-streaming), include the assistant's `thinking`, `content` and `tool_calls` alongside the tool results. The router maps `thinking` to [Studio's `reasoning_content` field](https://github.com/unslothai/unsloth/blob/245ef037383a654fec32e23b317e027d591595a0/studio/backend/routes/inference.py#L30392-L30413) for models that advertise `thinking` or have returned that field. Configure `thinking` on each compatible replica to preserve history when switching servers.
+
+The router can retry a connection failure before dispatch or an explicit HTTP 429 or 503. It checks that each fallback is still available and enabled. A broken connection during generation or malformed response ends the request without replaying the prompt. If an OpenAI-compatible stream fails, the client receives an error event or JSON line and no success marker. For [multiple choices](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events), each requested index must finish.
+
+### Waking a sleeping host
+
+Enable Wake-on-LAN on the host. The router can learn its MAC address while it is online and save the last known models with metrics. To wake on first use, add `"mac":"02:00:00:00:00:01"` alongside `url` and `models`, using the actual MAC address. A matching inference request can initiate wake when no live candidate is available. Model listing and health checks send no magic packets. Services on the same MAC share a wake packet and check readiness independently.
+
+The router waits up to 90 seconds for a waking OpenAI-compatible service to report a usable model. A rejected API key ends rapid polling for that service. A successful wake starts HTTP keep-alive probes during active requests. These probes cannot guarantee that macOS will stay awake. The router does not start Studio, load weights or control OS sleep.
+
+To check the Mac, first verify both examples while it is awake. Let it sleep, confirm that listing models sends no wake packet, then repeat a chat request using its unique alias. Check that the selected service recovers and a long generation runs past the Mac's idle timeout.
 
 ## Adaptive routing
 
@@ -55,7 +116,9 @@ Open a request's **Routing Decision** to inspect the classification, context and
 
 ## Linux systemd service
 
-Register the service with `sudo node scripts/service.js register`. Configure remote nodes in `/etc/ollama-router.env`. Updates preserve that file. After pulling changes, run `sudo node scripts/service.js update`. Inspect logs with `journalctl -u ollama-router -f`.
+Register WoLper with `sudo node scripts/service.js register`. New installations use `wolper.service`, read configuration from `/etc/wolper.env` and store metrics in `/var/lib/wolper`. Follow the logs with `journalctl -u wolper -f`.
+
+After pulling changes, run `sudo node scripts/service.js update`. **Upgrading from Ollama Router?** The same command reuses `ollama-router.service`, its service account, `/etc/ollama-router.env` and the existing data directory. Use `journalctl -u ollama-router -f` for that installation.
 
 Run `npm run service -- --help` for lifecycle and removal commands. The `--purge` option also removes installed data, configuration and the service user.
 

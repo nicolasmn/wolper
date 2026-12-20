@@ -13,7 +13,7 @@
 
 import { predictDuration, type InferencePlan } from './inference-plan.js'
 import type { AnalysisResult } from './request-analyzer.js'
-import type { LoadedModel, LoadedState, ModelInfo } from './models.js'
+import type { LoadedModel, LoadedState, ModelInfo, ModelProfile } from './models.js'
 import type { CloudUsage } from './cloud-usage.js'
 
 export type ProfileKind = 'fast' | 'chat' | 'complex' | 'reasoning'
@@ -266,6 +266,14 @@ export class TaskProfile {
 export function fitsContext(contextLength: number, analysis: AnalysisResult): boolean {
   if (contextLength <= 0) return true
   return (analysis.estimatedInputTokens || 0) <= contextLength
+}
+
+/** Match both live and sleeping replicas against the same input requirements. */
+export function fitsInput(profile: ModelProfile, analysis: AnalysisResult): boolean {
+  return (!analysis.needsTools || profile.supportsTools) &&
+    (!analysis.needsVision || profile.supportsVision) &&
+    (!analysis.needsAudio || profile.supportsAudio) &&
+    fitsContext(profile.contextLength, analysis)
 }
 
 // ─── Signals ────────────────────────────────────────────────────────
