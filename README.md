@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/wolper.png" alt="WoLper, a sleeping winged hare with golden antlers, a curled fox tail and one ear raised" width="220" height="220">
+</p>
+
 <h1 align="center">WoLper</h1>
 <p align="center"><strong>One endpoint. Smarter routing for local AI.</strong></p>
 
@@ -5,7 +9,9 @@ Point your clients at WoLper to use **Ollama and OpenAI-compatible servers** tog
 
 ## Why WoLper?
 
-In Bavarian folklore, the [Wolpertinger](https://www.iamexpat.de/lifestyle/lifestyle-news/german-folklore-wolpertinger) is a woodland creature assembled from spare parts. It seemed a fitting namesake for a router that brings different inference servers together on a Raspberry Pi.
+In Bavarian folklore, the [Wolpertinger](https://www.iamexpat.de/lifestyle/lifestyle-news/german-folklore-wolpertinger) is a woodland creature assembled from spare parts. Ours has a hare’s ears, a roebuck’s antlers, a jay’s wings and a fox’s tail. It nests on a Raspberry Pi.
+
+WoLper keeps one ear up for prompts and lets sleeping GPUs lie. Usually.
 
 The **WoL** in WoLper stands for **Wake-on-LAN**. When only a sleeping machine can handle a request, WoLper sends it a [magic packet](src/network.ts) containing six bytes of `FF` followed by the machine’s MAC address sixteen times.
 
