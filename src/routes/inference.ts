@@ -4,8 +4,8 @@ import { isNativeGeneration } from '../reasoning.js'
 import type { RouteDeps } from '../app.js'
 import {
   handleSelectionError,
-  handleStreamingRequest,
   isAbortError,
+  isResidencyRequest,
   makeRequestId,
   readJsonBody,
   selectCandidatesOrHandleError,
@@ -113,16 +113,18 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
         const cached = native || task === 'systemone' ? null :
           requestRouter.peekCachedRouting?.(reqBody, task) ?? requestRouter.peekSignalCache?.(reqBody, task)
         const endpointType = task === 'messages' ? 'chat' : task
+        // Ollama renders the template as a single JSON response without generating.
+        const renderOnly = native && reqBody._debug_render_only === true
+        const streaming = route.stream === 'ndjson' ? !renderOnly && reqBody.stream !== false : !!(route.stream && reqBody.stream)
         const analysis = cached ? undefined : requestRouter.analyzeRequest(reqBody, task)
         if (analysis && task !== 'systemone' && task !== 'embeddings') {
           analysis.native = native
           if (native) {
-            analysis.isStreaming = reqBody.stream !== false
+            analysis.isStreaming = streaming
             // Empty requests control residency. Raw prompts, templates, token
             // contexts and infill have no chat-completions equivalent.
-            analysis.requiresOllama = task === 'generate'
-              ? !reqBody.prompt || !!(reqBody.raw || reqBody.template || reqBody.suffix || analysis.contextTokens)
-              : !Array.isArray(reqBody.messages) || !reqBody.messages.length
+            analysis.requiresOllama = renderOnly || isResidencyRequest(endpoint, reqBody) ||
+              (task === 'generate' && !!(reqBody.raw || reqBody.template || reqBody.suffix || analysis.contextTokens))
           }
         }
         history.startRequest({ requestId, endpointType, reqBody, analysis: analysis ?? {}, skipCapture: !!cached })
@@ -135,18 +137,10 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
         if (!candidates) return
         history.recordSelection(requestId, candidates, analysis?.decision)
 
-        const context = { ...deps, requestId, reqBody, endpoint, res, rawBody: raw }
-        if (route.stream && (route.stream === 'ndjson' ? reqBody.stream !== false : reqBody.stream)) {
-          await handleStreamingRequest({
-            ...context, candidates,
-            signal, forwardContentType: route.stream !== 'sse',
-            sseTerminator: route.stream === 'sse',
-          })
-          return
-        }
-
         const handled = await tryCandidatesWithRetry({
-          ...context, candidates, signal, tokensFromResult: route.tokens, responseContentFrom: route.content,
+          ...deps, requestId, reqBody, endpoint, res, rawBody: raw, candidates, signal, analysis,
+          stream: streaming ? route.stream : undefined,
+          tokensFromResult: route.tokens, responseContentFrom: route.content,
           successLog: route.successLog,
           failureLog: native ? `${endpoint} model failed, trying next` : `${label} failed, trying next`,
         })

@@ -290,6 +290,107 @@ describe('DiscoveryManager.tryWakeNodesForRequest', () => {
     } finally { discovery.stopPeriodicProbe() }
   })
 
+  it.each(['auto', 'local'])('waits for vision after a concurrent text request on %s becomes ready', async model => {
+    const url = 'http://192.168.1.12:8888'
+    const mac = 'aa:bb:cc:dd:ee:12'
+    const discovery = new DiscoveryManager({ openaiNodes: [{ url, mac, models: { local: 'm', vision: 'v' } }] })
+    const router = new RequestRouter(discovery, new LoadManager())
+    try {
+      let loaded = true
+      mockRequest.mockImplementation(async () => ({
+        statusCode: 200, body: { json: async () => ({ data: model === 'auto'
+          ? [{ id: 'm', capabilities: [] }, { id: 'v', capabilities: ['vision'], loaded }]
+          : [{ id: 'm', capabilities: loaded ? ['vision'] : [] }] }) },
+      }))
+      await discovery.initialize()
+      discovery.markNodeUnreachable(url)
+      mockRequest.mockClear()
+      loaded = false
+      const text = router.selectForChat({ model, messages: [{ role: 'user', content: 'hi' }] })
+      await jest.advanceTimersByTimeAsync(100)
+      const vision = router.selectForChat({ model, messages: [{ role: 'user', content: [
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,abc' } },
+      ] }] })
+      await jest.advanceTimersByTimeAsync(4500)
+      await expect(text).resolves.toMatchObject([{ modelName: 'local' }])
+      loaded = true
+      await jest.advanceTimersByTimeAsync(4000)
+      await expect(vision).resolves.toMatchObject([{ modelName: model === 'auto' ? 'vision' : 'local' }])
+      expect(mockSendWakeOnLan).toHaveBeenCalledTimes(1)
+      expect(mockRequest).toHaveBeenCalledTimes(2)
+    } finally { discovery.stopPeriodicProbe() }
+  })
+
+  it('admits only supported requests joining auto while the first catalog is empty', async () => {
+    const url = 'http://192.168.1.12:8888'
+    const discovery = new DiscoveryManager({ openaiNodes: [{ url, mac: 'aa:bb:cc:dd:ee:12', models: {
+      vision: { id: 'm', capabilities: ['vision'] },
+    } }] })
+    try {
+      mockRequest.mockRejectedValue(new Error('asleep'))
+      await discovery.initialize()
+      expect(discovery.tryWakeNodesForRequest('auto', makeAnalysis())).toBe(true)
+      mockRequest.mockResolvedValue({ statusCode: 200, body: { json: async () => ({ data: [] }) } })
+      await jest.advanceTimersByTimeAsync(3500)
+      expect(discovery.tryWakeNodesForRequest('auto', makeAnalysis({ needsVision: true }))).toBe(true)
+      expect(discovery.tryWakeNodesForRequest('auto', makeAnalysis({ needsTools: true }))).toBe(false)
+      expect(mockSendWakeOnLan).toHaveBeenCalledTimes(1)
+    } finally { discovery.stopPeriodicProbe() }
+  })
+
+  it('keeps a busy service awake when a different model times out during startup', async () => {
+    const url = 'http://192.168.1.12:8888'
+    const discovery = new DiscoveryManager({
+      openaiNodes: [{ url, mac: 'aa:bb:cc:dd:ee:12', models: { text: 'm', other: 'v' } }],
+    })
+    const router = new RequestRouter(discovery, new LoadManager())
+    try {
+      mockRequest.mockRejectedValue(new Error('asleep'))
+      await discovery.initialize()
+      mockRequest.mockResolvedValue({
+        statusCode: 200, body: { json: async () => ({ data: [{ id: 'm' }] }) },
+      })
+      const text = router.selectForChat({ model: 'text', messages: [{ role: 'user', content: 'hi' }] })
+      const other = router.selectForChat({ model: 'other', messages: [{ role: 'user', content: 'hi' }] })
+      await jest.advanceTimersByTimeAsync(4500)
+      await expect(text).resolves.toMatchObject([{ modelName: 'text' }])
+      const node = discovery.getNodes().get(url)!
+      node.activeRequests = 1
+      await jest.advanceTimersByTimeAsync(86_000)
+      await expect(other).resolves.toBeNull()
+      mockRequest.mockClear()
+      await jest.advanceTimersByTimeAsync(25_000)
+      expect(mockRequest).toHaveBeenCalledTimes(1)
+      node.activeRequests = 0
+      await jest.advanceTimersByTimeAsync(25_000)
+      expect(mockRequest).toHaveBeenCalledTimes(1)
+    } finally { discovery.stopPeriodicProbe() }
+  })
+
+  it('replaces a previous keep-alive when a service needs another wake', async () => {
+    const url = 'http://192.168.1.12:8888'
+    const discovery = new DiscoveryManager({
+      openaiNodes: [{ url, mac: 'aa:bb:cc:dd:ee:12', models: { text: 'm', other: 'v' } }],
+    })
+    try {
+      mockRequest.mockRejectedValue(new Error('asleep'))
+      await discovery.initialize()
+      mockRequest.mockResolvedValue({
+        statusCode: 200, body: { json: async () => ({ data: [{ id: 'm' }] }) },
+      })
+      expect(discovery.tryWakeNodesForRequest('text', makeAnalysis())).toBe(true)
+      await jest.advanceTimersByTimeAsync(3500)
+      discovery.markNodeUnreachable(url)
+      expect(discovery.tryWakeNodesForRequest('other', makeAnalysis())).toBe(true)
+      discovery.getNodes().get(url)!.activeRequests = 1
+      mockRequest.mockClear()
+      await jest.advanceTimersByTimeAsync(25_000)
+      // Only the three-second wake probe is needed while the other model starts.
+      expect(mockRequest).toHaveBeenCalledTimes(8)
+      expect(mockSendWakeOnLan).toHaveBeenCalledTimes(1)
+    } finally { discovery.stopPeriodicProbe() }
+  })
+
   it('keeps an unloaded configured model out of discovery but can wake its host after it sleeps', async () => {
     const url = 'http://192.168.1.12:8888'
     const discovery = new DiscoveryManager({

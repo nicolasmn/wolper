@@ -243,10 +243,12 @@ export class RequestAnalyzer {
    * Analyze an incoming request and determine what the model needs to support.
    * @param reqBody - request body
    * @param endpointType - endpoint category
+   * @param mode - cached rankings only need request requirements, not complexity hints
    */
   analyze(
     reqBody: Record<string, unknown>,
     endpointType: EndpointType,
+    mode: 'full' | 'requirements' = 'full',
   ): AnalysisResult {
     if (endpointType === 'embeddings') {
       return {
@@ -278,8 +280,9 @@ export class RequestAnalyzer {
     const generate = endpointType === 'generate'
     const contextTokens = generate && Array.isArray(reqBody.context) ? reqBody.context.length : 0
     const estimatedInputTokens = contextTokens + measured.estimatedInputTokens
-    const { hasCodeSignals, preferReasoning, preferFast } =
-      deriveComplexityFlags(estimatedInputTokens, userText, maxOutputTokens, messages.length)
+    const { hasCodeSignals, preferReasoning, preferFast } = mode === 'requirements'
+      ? { hasCodeSignals: false, preferReasoning: false, preferFast: false }
+      : deriveComplexityFlags(estimatedInputTokens, userText, maxOutputTokens, messages.length)
 
     return {
       endpointType,

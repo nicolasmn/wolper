@@ -15,6 +15,7 @@ import { predictDuration, type InferencePlan } from './inference-plan.js'
 import type { AnalysisResult } from './request-analyzer.js'
 import type { LoadedModel, LoadedState, ModelInfo, ModelProfile } from './models.js'
 import type { CloudUsage } from './cloud-usage.js'
+import { requestsThinking } from './reasoning.js'
 
 export type ProfileKind = 'fast' | 'chat' | 'complex' | 'reasoning'
 
@@ -268,12 +269,34 @@ export function fitsContext(contextLength: number, analysis: AnalysisResult): bo
   return (analysis.estimatedInputTokens || 0) <= contextLength
 }
 
-/** Match both live and sleeping replicas against the same input requirements. */
-export function fitsInput(profile: ModelProfile, analysis: AnalysisResult): boolean {
+function fitsCapabilities(profile: ModelProfile, analysis: AnalysisResult): boolean {
   return (!analysis.needsTools || profile.supportsTools) &&
     (!analysis.needsVision || profile.supportsVision) &&
-    (!analysis.needsAudio || profile.supportsAudio) &&
-    fitsContext(profile.contextLength, analysis)
+    (!analysis.needsAudio || profile.supportsAudio)
+}
+
+/** Match both live and sleeping replicas against the same input requirements. */
+export function fitsInput(profile: ModelProfile, analysis: AnalysisResult): boolean {
+  return fitsCapabilities(profile, analysis) && fitsContext(profile.contextLength, analysis)
+}
+
+export function supportsThinking(profile: ModelProfile): boolean {
+  const values = profile.thinking?.values
+  return Array.isArray(values) && values.length ? values.some(requestsThinking) : profile.supportsThinking
+}
+
+/** A named model may support unadvertised features. A known task or context
+ *  mismatch is conclusive even if capability metadata is missing. */
+export function namedInputFit(model: ModelInfo, analysis: AnalysisResult): 'match' | 'unknown' | 'incompatible' {
+  const { profile } = model
+  if (analysis.needsEmbeddings) return 'match'
+  if (!profile.isChatCapable || (profile.contextLengthKnown && !fitsContext(profile.contextLength, analysis))) {
+    return 'incompatible'
+  }
+  if (fitsCapabilities(profile, analysis) && (!requestsThinking(analysis.clientThinking) || supportsThinking(profile))) {
+    return 'match'
+  }
+  return model.capabilitiesDeclared ? 'incompatible' : 'unknown'
 }
 
 // ─── Signals ────────────────────────────────────────────────────────

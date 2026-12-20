@@ -12,8 +12,9 @@ function imageUrl(image: string): string {
   return `data:image/${type};base64,${image}`
 }
 
-function chatMessages(messages: Body[], supportsThinking: boolean): Body[] {
+function chatMessages(messages: Body[], supportsThinking: boolean, rawBody?: Buffer | null): Body[] {
   const pending: Array<{ name: unknown; id: string }> = []
+  let history: Body[] | undefined
   return messages.map((message, index) => {
     const { role, content, thinking, images, tool_calls: calls, tool_call_id: callId, tool_name: toolName } = message
     const result: Body = { role, content: content ?? '' }
@@ -27,8 +28,13 @@ function chatMessages(messages: Body[], supportsThinking: boolean): Body[] {
       ]
     }
     if (Array.isArray(calls) && calls.length) {
+      // Only reparse native tool history, and only use it for the arguments.
+      // Keep the routed model, sampling options and merged images as prepared.
+      if (rawBody && !history) history = (parseWithExactNumbers(rawBody.toString()) as { messages: Body[] }).messages
+      const originalCalls = history?.[index]?.tool_calls
       result.tool_calls = calls.map((call, n) => {
-        const { name, arguments: args } = call.function
+        const { name } = call.function
+        const args = Array.isArray(originalCalls) ? originalCalls[n].function.arguments : call.function.arguments
         const id = call.id || `call_${index}_${n}`
         pending.push({ name, id })
         return { id, type: 'function', function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args ?? {}) } }
@@ -44,14 +50,14 @@ function chatMessages(messages: Body[], supportsThinking: boolean): Body[] {
   })
 }
 
-export function toChatCompletion(body: Body, endpoint: string, model: ModelInfo): Body {
+export function toChatCompletion(body: Body, endpoint: string, model: ModelInfo, rawBody?: Buffer | null): Body {
   const stream = body.stream !== false
   const messages = endpoint === '/api/generate' ? [
     ...(body.system ? [{ role: 'system', content: body.system }] : []),
     { role: 'user', content: body.prompt, images: body.images },
   ] : body.messages as Body[]
   const supportsThinking = model.profile.supportsThinking || !!model.returnsReasoningContent
-  const result: Body = { model: body.model, messages: chatMessages(messages, supportsThinking), stream }
+  const result: Body = { model: body.model, messages: chatMessages(messages, supportsThinking, rawBody), stream }
   if (stream) result.stream_options = { include_usage: true }
   if (Array.isArray(body.tools) && body.tools.length) result.tools = body.tools
   const options = body.options as Body | undefined
@@ -96,24 +102,58 @@ interface Completion {
   usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } }
 }
 
+// Tool arguments cross the wire as JSON text in OpenAI and as an object in
+// Ollama. On Node 22+ keep the parser's original number tokens through stringify.
+function parseWithExactNumbers(json: string): unknown {
+  const { rawJSON } = JSON as JSON & { rawJSON(source: string): unknown }
+  return JSON.parse(json, (_key, value: unknown, context?: { source: string }) => {
+    if (typeof value !== 'number') return value
+    if (!context?.source) throw new Error('Missing number source')
+    return rawJSON(context.source)
+  })
+}
+
 function ollamaToolCall(call: ToolCall, index: number) {
+  const raw = call.function.arguments || '{}'
+  if (!call.function.name || typeof raw !== 'string' || !raw.trimStart().startsWith('{')) {
+    throw new Error('Invalid tool call from chat server')
+  }
   let args: unknown
   try {
-    args = JSON.parse(call.function.arguments || '{}')
+    args = parseWithExactNumbers(raw)
   } catch {
     throw new Error('Invalid tool call arguments from chat server')
-  }
-  if (!call.function.name || !args || typeof args !== 'object' || Array.isArray(args)) {
-    throw new Error('Invalid tool call from chat server')
   }
   return { id: call.id, function: { index: call.index ?? index, name: call.function.name, arguments: args } }
 }
 
-export function fromChatCompletion(result: unknown, endpoint: string, model: ModelInfo): Body {
+function choiceCount(endpoint: string, n: unknown): number {
+  return endpoint === '/v1/chat/completions' && typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : 1
+}
+
+function choiceIndex(choice: Choice, count: number): number {
+  // Some compatible servers omit the index when only one choice is possible.
+  const index = choice.index ?? (count === 1 ? 0 : -1)
+  if (!Number.isSafeInteger(index) || index < 0 || index >= count) throw new Error('Invalid choice index')
+  return index
+}
+
+export function fromChatCompletion(result: unknown, endpoint: string, model: ModelInfo, n?: unknown): Body {
   const response = result as Completion & Body
-  const choice = response?.choices?.[0]
-  const message = choice?.message
-  if (!message || typeof message !== 'object' || response.error) throw new Error('Invalid chat completion response')
+  const count = choiceCount(endpoint, n)
+  if (response?.error || !Array.isArray(response?.choices) || response.choices.length !== count) {
+    throw new Error('Invalid chat completion response')
+  }
+  const seen = new Set<number>()
+  for (const choice of response.choices) {
+    const message = choice?.message
+    if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('Invalid chat message')
+    const index = choiceIndex(choice, count)
+    if (seen.has(index)) throw new Error('Duplicate choice index')
+    seen.add(index)
+  }
+  const choice = response.choices[0]
+  const message = choice.message!
   if (typeof message.reasoning_content === 'string' && message.reasoning_content) model.returnsReasoningContent = true
   if (endpoint === '/v1/chat/completions') return response
   return ollamaChunk(endpoint, message, choice.logprobs, { reason: choice.finish_reason, usage: response.usage })
@@ -156,7 +196,7 @@ export class OpenAIChatStream {
     private observe: (event: Body) => void,
     n?: unknown,
   ) {
-    this.expectedChoices = !this.native && typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : 1
+    this.expectedChoices = choiceCount(endpoint, n)
   }
 
   private get native() { return this.endpoint !== '/v1/chat/completions' }
@@ -197,8 +237,7 @@ export class OpenAIChatStream {
     if (event.error || !Array.isArray(event.choices)) throw new Error('Invalid chat event')
     if (event.usage) this.usage = event.usage
     for (const choice of event.choices) {
-      const index = choice.index ?? (this.expectedChoices === 1 ? 0 : -1)
-      if (!Number.isSafeInteger(index) || index < 0 || index >= this.expectedChoices) throw new Error('Invalid choice index')
+      const index = choiceIndex(choice, this.expectedChoices)
       this.hasChoice = true
       const reasoning = choice.delta?.reasoning_content
       if (typeof reasoning === 'string' && reasoning) this.model.returnsReasoningContent = true

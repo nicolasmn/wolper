@@ -30,6 +30,13 @@ export function isRouterResponse(headers: IncomingHttpHeaders): boolean {
   return ROUTER_HEADERS.some(name => headers?.[name.toLowerCase()] !== undefined)
 }
 
+/** Only these failures prove the server couldn't have received the prompt.
+ * A reset, body/headers timeout or unspecified timeout can follow acceptance. */
+export function failedToConnect(err: NodeJS.ErrnoException): boolean {
+  return (err.code === 'ETIMEDOUT' && err.syscall === 'connect') ||
+    ['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(err.code ?? '')
+}
+
 const OLLAMA_PORT = 11434
 const SCAN_CONCURRENCY = 30
 const SCAN_TIMEOUT_MS = 300

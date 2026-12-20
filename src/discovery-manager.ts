@@ -5,11 +5,11 @@ import {
 } from './models.js'
 import { resolveNodeMemoryBytes, type NodeMemoryEntry, type OpenAINodeConfig } from './config.js'
 import type { RouterSettings } from './router-settings.js'
-import { DEFAULT_KEEP_ALIVE_MS, estimateFootprint, fitsInput } from './routing-score.js'
+import { DEFAULT_KEEP_ALIVE_MS, estimateFootprint, fitsInput, namedInputFit } from './routing-score.js'
 import { ema, observeWorkload, type InferencePlan, type PromptUsage } from './inference-plan.js'
 import { createLogger } from './logger.js'
 import { MetricsStore, type PersistedModelMetrics } from './metrics-store.js'
-import { NetworkScanner, getSelfAddresses, arpLookup, sendWakeOnLan, extractIp, isRouterResponse } from './network.js'
+import { NetworkScanner, getSelfAddresses, arpLookup, sendWakeOnLan, extractIp, isRouterResponse, failedToConnect } from './network.js'
 import type { AnalysisResult } from './request-analyzer.js'
 import { OPENAI_WAKE_TIMEOUT_MS, resolveOpenAINode, restoreWakeAliases, supportsRequest, updateOpenAICatalog } from './openai-node.js'
 import { disabledModelsStore } from './routing-state.js'
@@ -48,10 +48,11 @@ const DEFAULT_PROBE_INTERVAL = 30_000
 const DEFAULT_SCAN_INTERVAL = 60_000
 export const DEFAULT_SCAN_INTERVAL_ACTIVE = 30 * 60_000
 
-interface WakeTarget {
-  analysis: AnalysisResult
-  /** Capabilities seen before startup for other requests joining this wake. */
-  profile?: ModelProfile
+interface OpenAIWake {
+  /** Startup responses can temporarily omit models known before sleep. */
+  models: ReadonlyMap<string, ModelInfo>
+  /** One alias can have concurrent waiters with different input requirements. */
+  pending: Map<string, Set<AnalysisResult>>
 }
 
 export class DiscoveryManager {
@@ -81,7 +82,7 @@ export class DiscoveryManager {
   /** Active wake-probe timers — cleared when node comes online or times out. */
   private _wakeProbes: Map<string, NodeJS.Timeout>
   /** A service may respond to /v1/models before the requested model is ready. */
-  readonly #openaiWakeTargets = new Map<string, Map<string, WakeTarget>>()
+  readonly #openaiWakes = new Map<string, OpenAIWake>()
   /** Active keep-alive timers — cleared on shutdown. */
   private _keepAliveTimers: Map<string, NodeJS.Timeout>
   /** Consecutive probe failure counts — resets on success. */
@@ -282,7 +283,7 @@ export class DiscoveryManager {
     const modelInfo = (d.model_info ?? {}) as Record<string, unknown>
     const paramCount = modelInfo['general.parameter_count'] as number | undefined
     const parameters = paramCount ? paramCount / 1e9 : 0
-    let contextLength = 4096
+    let contextLength: number | undefined
     for (const [key, val] of Object.entries(modelInfo)) {
       if (key.endsWith('.context_length') && typeof val === 'number') { contextLength = val; break }
     }
@@ -436,8 +437,7 @@ export class DiscoveryManager {
   removeNode(host: string): boolean {
     if (!this.inventory.has(host)) return false
     this._stopWakeProbe(host)
-    clearInterval(this._keepAliveTimers.get(host))
-    this._keepAliveTimers.delete(host)
+    this._stopKeepAlive(host)
     this.inventory.delete(host)
     logger.info({ host }, 'Node manually removed from inventory')
     this.persistMetrics()
@@ -493,7 +493,7 @@ export class DiscoveryManager {
     if (this.scanTimer) { clearTimeout(this.scanTimer); this.scanTimer = null }
     for (const timer of this._wakeProbes.values()) clearInterval(timer)
     this._wakeProbes.clear()
-    this.#openaiWakeTargets.clear()
+    this.#openaiWakes.clear()
     for (const timer of this._keepAliveTimers.values()) clearInterval(timer)
     this._keepAliveTimers.clear()
   }
@@ -749,7 +749,7 @@ export class DiscoveryManager {
   }
 
   isOpenAIWakePending(model: string): boolean {
-    for (const targets of this.#openaiWakeTargets.values()) if (targets.has(model)) return true
+    for (const wake of this.#openaiWakes.values()) if (wake.pending.has(model)) return true
     return false
   }
 
@@ -757,8 +757,7 @@ export class DiscoveryManager {
     if (this.isOpenAIWakePending(model)) return true
     for (const host of this._wakeProbes.keys()) {
       const node = this.inventory.get(host)
-      if (node && isLocalOllama(node) &&
-          this._offlineNodeCouldServe(node, model, analysis, VIRTUAL_MODELS.has(model), false)) return true
+      if (node && isLocalOllama(node) && this._offlineNodeCouldServe(node, model, analysis)) return true
     }
     return false
   }
@@ -776,40 +775,38 @@ export class DiscoveryManager {
    *  matching replicas, including sleeping ones, whenever they are known. */
   hasFittingReplica(name: string, analysis: AnalysisResult): boolean {
     for (const node of this.inventory.values()) {
-      if (!supportsRequest(node, analysis) || disabledModelsStore.isDisabled(node.host, name)) continue
-      const current = node.models.get(name)?.profile
-      if (current && !current.supportsDecision && fitsInput(current, analysis)) return true
-      const waking = this.#openaiWakeTargets.get(node.host)?.get(name)?.profile
-      if (waking && fitsInput(waking, analysis)) return true
+      if (node.discoveryRejected || !supportsRequest(node, analysis) || disabledModelsStore.isDisabled(node.host, name)) continue
+      const current = node.models.get(name)
+      if (current && namedInputFit(current, analysis) === 'match') return true
+      const waking = this.#openaiWakes.get(node.host)?.models.get(name)
+      if (waking && namedInputFit(waking, analysis) === 'match') return true
     }
     return false
   }
 
   fitsNamedInput(model: ModelInfo, analysis: AnalysisResult, requireFit = false): boolean {
-    if (fitsInput(model.profile, analysis)) return true
-    return !requireFit && !model.capabilitiesDeclared && !this.hasFittingReplica(model.name, analysis)
+    const fit = namedInputFit(model, analysis)
+    return fit === 'match' || (fit === 'unknown' && !requireFit && !this.hasFittingReplica(model.name, analysis))
   }
 
   /** Start or join an existing wake for eligible offline nodes. */
   tryWakeNodesForRequest(model: string, analysis: AnalysisResult, options: { decisionOnly?: boolean } = {}): boolean {
-    const isVirtual = VIRTUAL_MODELS.has(model)
     let triggered = false
     for (const [host, node] of this.inventory) {
       if (node.cloud || node.discoveryRejected || !supportsRequest(node, analysis)) continue
-      if (this.#openaiWakeTargets.get(host)?.has(model)) {
-        triggered = true
-        continue
-      }
-      if (node.reachable) continue
+      const wake = this.#openaiWakes.get(host)
+      if (node.reachable && !wake) continue
       if (this._isLocalhost(host)) continue
       if (!node.mac) continue
-      if (!this._offlineNodeCouldServe(node, model, analysis, isVirtual, options.decisionOnly ?? false)) continue
+      if (!this._offlineNodeCouldServe(node, model, analysis, options.decisionOnly, wake?.models)) continue
       if (node.provider === 'openai') {
-        const targets = this.#openaiWakeTargets.get(host) ?? new Map<string, WakeTarget>()
-        targets.set(model, { analysis, profile: node.models.get(model)?.profile })
-        this.#openaiWakeTargets.set(host, targets)
+        const pending = wake?.pending ?? new Map<string, Set<AnalysisResult>>()
+        const requests = pending.get(model) ?? new Set<AnalysisResult>()
+        requests.add(analysis)
+        pending.set(model, requests)
+        if (!wake) this.#openaiWakes.set(host, { models: new Map(node.models), pending })
       }
-      this._triggerWol(host, node.mac)
+      if (!wake) this._triggerWol(host, node.mac)
       triggered = true
     }
     return triggered
@@ -846,18 +843,18 @@ export class DiscoveryManager {
     node: NodeInfo,
     model: string,
     analysis: AnalysisResult,
-    isVirtual: boolean,
-    decisionOnly: boolean,
+    decisionOnly = false,
+    models: ReadonlyMap<string, ModelInfo> = node.models,
   ): boolean {
-    if (node.models.size === 0) return false
-    if (!isVirtual) {
+    if (models.size === 0) return false
+    if (!VIRTUAL_MODELS.has(model)) {
       if (disabledModelsStore.isDisabled(node.host, model)) return false
-      const modelInfo = node.models.get(model)
+      const modelInfo = models.get(model)
       return !!modelInfo && modelInfo.profile.supportsDecision === decisionOnly &&
         (decisionOnly || this.fitsNamedInput(modelInfo, analysis))
     }
 
-    for (const modelInfo of node.models.values()) {
+    for (const modelInfo of models.values()) {
       if (disabledModelsStore.isDisabled(node.host, modelInfo.name)) continue
       const { profile } = modelInfo
       if (profile.supportsDecision !== decisionOnly) continue
@@ -903,11 +900,12 @@ export class DiscoveryManager {
   private _stopWakeProbe(host: string): void {
     clearInterval(this._wakeProbes.get(host))
     this._wakeProbes.delete(host)
-    this.#openaiWakeTargets.delete(host)
+    this.#openaiWakes.delete(host)
   }
 
   private _startWakeProbe(nodeHost: string): void {
     if (this._wakeProbes.has(nodeHost)) return
+    this._stopKeepAlive(nodeHost)
     const started = Date.now()
     const timeout = this.inventory.get(nodeHost)?.provider === 'openai' ? OPENAI_WAKE_TIMEOUT_MS : 120_000
     const INTERVAL_MS = 3_000
@@ -915,6 +913,10 @@ export class DiscoveryManager {
     const timer = setInterval(async () => {
       if (Date.now() - started >= timeout) {
         this._stopWakeProbe(nodeHost)
+        // The rapid polls kept the service awake while other models loaded.
+        // A request already running there still needs regular keep-alives.
+        const node = this.inventory.get(nodeHost)
+        if (node?.reachable && node.activeRequests > 0) this._startKeepAlive(nodeHost)
         logger.warn({ nodeHost }, 'Wake probe timed out before the service and model were ready')
         return
       }
@@ -924,10 +926,13 @@ export class DiscoveryManager {
         await this._probeNode(nodeHost)
         const node = this.inventory.get(nodeHost)
         if (node?.reachable && this._wakeProbes.get(nodeHost) === timer) {
-          const targets = this.#openaiWakeTargets.get(nodeHost)
+          const targets = this.#openaiWakes.get(nodeHost)?.pending
           if (targets) {
-            for (const [model, { analysis }] of targets) {
-              if (this._offlineNodeCouldServe(node, model, analysis, VIRTUAL_MODELS.has(model), false)) targets.delete(model)
+            for (const [model, pending] of targets) {
+              for (const analysis of pending) {
+                if (this._offlineNodeCouldServe(node, model, analysis)) pending.delete(analysis)
+              }
+              if (!pending.size) targets.delete(model)
             }
             if (targets.size) return
           }
@@ -943,6 +948,11 @@ export class DiscoveryManager {
     this._wakeProbes.set(nodeHost, timer)
   }
 
+  private _stopKeepAlive(host: string): void {
+    clearInterval(this._keepAliveTimers.get(host))
+    this._keepAliveTimers.delete(host)
+  }
+
   /**
    * Sends a best-effort HTTP keep-alive to a woken node every
    * KEEP_ALIVE_INTERVAL_MS while the node is reachable and has active requests.
@@ -954,8 +964,7 @@ export class DiscoveryManager {
     const timer = setInterval(async () => {
       const node = this.inventory.get(nodeHost)
       if (!node?.reachable || node.activeRequests === 0) {
-        clearInterval(timer)
-        this._keepAliveTimers.delete(nodeHost)
+        this._stopKeepAlive(nodeHost)
         logger.debug({ nodeHost }, 'Keep-alive stopped — node idle or offline')
         return
       }
@@ -1046,12 +1055,9 @@ export class DiscoveryManager {
     const model = node?.models.get(modelName)
     if (model) model.failures++
     const isNetworkError =
-      err?.code === 'ECONNREFUSED' ||
+      failedToConnect(err) ||
       err?.code === 'ECONNRESET' ||
       err?.code === 'ETIMEDOUT' ||
-      // undici throws ConnectTimeoutError when a node stops responding mid-TCP
-      // (asleep laptop) — same meaning as ETIMEDOUT for reachability purposes.
-      err?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
       err?.code === 'UND_ERR_BODY_TIMEOUT' ||
       err?.code === 'UND_ERR_HEADERS_TIMEOUT'
     if (isNetworkError) this.markNodeUnreachable(nodeHost)

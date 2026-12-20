@@ -18,6 +18,7 @@ import {
   estimateFootprint,
   fitsInput,
   scoreCandidate,
+  supportsThinking,
 } from './routing-score.js'
 import { planInference, type InferencePlan } from './inference-plan.js'
 import { EffortClassifier } from './effort-classifier.js'
@@ -32,18 +33,14 @@ export { VIRTUAL_MODELS }
 
 const STALE_SCAN_THRESHOLD_MS = 5 * 60 * 1000
 
-/** Bounded cache of routing decisions keyed by routing signature, so running
- *  threads (and similar requests) skip re-analysis and full candidate
- *  re-scoring on every turn. Entries expire after TTL and are evicted oldest-first. */
+/** Cache the ranking for fixed names, checking eligibility on every hit.
+ *  Entries expire after TTL and are evicted oldest-first. */
 const ROUTING_CACHE_MAX = 256
 const ROUTING_CACHE_TTL_MS = 60_000
-/** Token-count bucket width — small context growth keeps the cache hot; large
- *  growth busts it so a model isn't reused past its comfortable context window. */
+/** Small changes in prompt size can share a ranking. */
 const ROUTING_TOKEN_BUCKET = 4096
 
-/** Conversation-fast-path cache TTL. Running threads that send a stable
- *  conversation_id reuse the previous routing decision without re-analyzing
- *  the (often large) request body on every turn. */
+/** A stable conversation id allows a longer-lived ranking. */
 const ROUTING_CONV_TTL_MS = 5 * 60 * 1000
 
 /** Best-effort conversation id from common request fields. Cheap — only reads
@@ -123,7 +120,8 @@ export interface RoutingCandidate {
 export interface ModelCatalogEntry {
   id: string
   object: string
-  created?: number
+  /** Unix seconds, or zero when no creation time was advertised. */
+  created: number
   owned_by: string
   capabilities: string[] | null
   /** Advertised context window length. For virtual aliases this is the minimum
@@ -188,8 +186,7 @@ export class RequestRouter {
       typeof body.model === 'string' && !!body.model && !VIRTUAL_MODELS.has(body.model) && !this.fallbackToAuto
   }
   readonly #routingCache = new Map<string, { candidates: RoutingCandidate[]; cachedAt: number }>()
-  /** Conversation-fast-path cache keyed by conversation_id (+ cheap signals),
-   *  so running threads skip re-analysis and re-scoring on every turn. */
+  /** Conversation cache keyed by conversation_id and cheap signals. */
   readonly #conversationCache = new Map<string, { candidates: RoutingCandidate[]; cachedAt: number }>()
 
   constructor(discoveryManager: DiscoveryManager, loadManager: LoadManager) {
@@ -256,6 +253,7 @@ export class RequestRouter {
     reqBody: Record<string, unknown>,
     signal?: AbortSignal,
     options: SelectionOptions = {},
+    rejectedHosts?: ReadonlySet<string>,
   ): Promise<RoutingCandidate[] | null> {
     const waitingForOpenAI = this.discovery.isOpenAIWakePending(model)
     // A partial startup catalog can temporarily hide the only capable replica.
@@ -267,7 +265,8 @@ export class RequestRouter {
       await new Promise<void>((r) => setTimeout(r, WOL_POLL_INTERVAL_MS))
       if (signal?.aborted) return null
       const candidates = this._selectCandidates(model, analysis, reqBody, options, wake)
-      if (candidates) {
+        ?.filter(candidate => !rejectedHosts?.has(candidate.nodeHost))
+      if (candidates?.length) {
         logger.info({ model }, 'Node came online after WoL — routing request')
         return candidates
       }
@@ -296,6 +295,26 @@ export class RequestRouter {
 
     logger.info({ model }, 'No live candidates — WoL triggered, waiting for node to wake')
     return this._waitForWol(model, analysis, reqBody, signal, options)
+  }
+
+  /** A probe can still show a sleeping server as live. Recover the original
+   * selection without consuming a new override or retrying a busy replica. */
+  async wakeAfterConnectFailure(
+    failed: RoutingCandidate,
+    rejectedHosts: ReadonlySet<string>,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+    analysis?: AnalysisResult,
+  ): Promise<RoutingCandidate[] | null> {
+    if (signal?.aborted) return null
+    // Only non-native chat can arrive here via a cache hit without analysis.
+    const request = analysis ?? { ...this.analyzeRequest(body, 'chat'), native: false }
+    const original = typeof body.model === 'string' && body.model || 'auto'
+    const model = !failed.forcedModel && VIRTUAL_MODELS.has(original) ? original : failed.modelName
+    if (!this.discovery.tryWakeNodesForRequest(model, request)) return null
+    const candidates = await this._waitForWol(model, request, body, signal, {}, rejectedHosts)
+    if (failed.forcedModel) this._tagForced(candidates)
+    return candidates
   }
 
   selectForChat(body: Record<string, unknown>, signal?: AbortSignal, options?: SelectionOptions, analysis?: AnalysisResult) {
@@ -399,19 +418,16 @@ export class RequestRouter {
     const originalModel = (reqBody.model as string) || 'auto'
     const forcedModel = this._consumeOverride(reqBody.model)
 
-    // Conversation fast-path: running threads with a stable conversation id
-    // reuse the previous routing decision without re-analyzing the body.
+    // Both caches can reuse scores after checking the current turn's requirements.
     const scope = analysis?.endpointType ?? task
     const useCache = !forcedModel && !analysis?.native
-    const peeked = useCache ? this.peekCachedRouting(reqBody, scope) : null
+    const peeked = useCache ? this.peekCachedRouting(reqBody, scope, analysis) : null
     if (peeked) {
       logger.debug({ model: peeked[0]?.modelName, node: peeked[0]?.nodeHost }, 'Conversation cache hit — reusing routing decision')
       return peeked
     }
 
-    // Signal cache hit: cheap key (no text analysis), reuse previous routing
-    // decision and skip full candidate enumeration and scoring.
-    const signalHit = useCache ? this.peekSignalCache(reqBody, scope) : null
+    const signalHit = useCache ? this.peekSignalCache(reqBody, scope, analysis) : null
     if (signalHit) {
       logger.debug({ model: signalHit[0]?.modelName, node: signalHit[0]?.nodeHost }, 'Signal cache hit — reusing routing decision')
       return signalHit
@@ -650,7 +666,7 @@ export class RequestRouter {
       const { modelInfo, node, capabilities, contextLength } = entry
       models.push({
         id, object: 'model',
-        ...(modelInfo.created !== undefined ? { created: modelInfo.created } : {}),
+        created: modelInfo.created ?? 0,
         owned_by: modelInfo.owner ?? (node.cloud ? 'ollama-cloud' : 'ollama'),
         capabilities: capabilities.size ? [...capabilities] : null,
         context_length: contextLength || 0,
@@ -661,6 +677,7 @@ export class RequestRouter {
       models.push({
         id: alias,
         object: 'model',
+        created: 0,
         owned_by: 'wolper',
         capabilities: null,
         context_length: this._minContextForAlias(alias),
@@ -669,13 +686,7 @@ export class RequestRouter {
     return models
   }
 
-  /** Cache key from cheap, body-scanning-only signals — no full text analysis.
-   *  Used to check the signal cache before running RequestAnalyzer, so a
-   *  similar request can reuse the previous routing decision without
-   *  re-scanning message text. Less discriminating than the full analysis key:
-   *  two requests with the same cheap fields but very different text may
-   *  collide and reuse a suboptimal (but still viable) model.
-   */
+  /** This coarse key can match prompts with different requirements. */
   private _cheapRoutingCacheKey(reqBody: Record<string, unknown>, scope: string): string | null {
     const model = String(reqBody.model || 'auto')
     const tools = Array.isArray(reqBody.tools) && (reqBody.tools as unknown[]).length > 0
@@ -711,15 +722,13 @@ export class RequestRouter {
     ].join('|')
   }
 
-  /** Signal-cache peek: returns cached candidates for a similar request without
-   *  running RequestAnalyzer. Returns null on miss. */
-  peekSignalCache(reqBody: Record<string, unknown>, scope = 'chat'): RoutingCandidate[] | null {
+  peekSignalCache(reqBody: Record<string, unknown>, scope = 'chat', analysis?: AnalysisResult): RoutingCandidate[] | null {
     if (!this.canCacheRanking(reqBody)) return null
     const key = this._cheapRoutingCacheKey(reqBody, scope)
     if (!key) return null
     const cached = this.#routingCache.get(key)
     if (!cached || Date.now() - cached.cachedAt > ROUTING_CACHE_TTL_MS) return null
-    if (!cached.candidates.every(c => this._canReuseCandidate(c))) return null
+    if (!cached.candidates.every(c => this._canReuseCandidate(c, reqBody, scope, analysis))) return null
     return cached.candidates
   }
 
@@ -731,8 +740,9 @@ export class RequestRouter {
     }
   }
 
-  /** Both caches must yield to the next one-shot model override. */
-  private _canReuseCandidate(candidate: RoutingCandidate): boolean {
+  private _canReuseCandidate(
+    candidate: RoutingCandidate, reqBody: Record<string, unknown>, scope: string, analysis?: AnalysisResult,
+  ): boolean {
     if (forceModelStore.get() || this.discovery.isOpenAIWakePending(candidate.modelName)) return false
     if (!this.discovery.isModelAvailable(candidate.nodeHost, candidate.modelInfo)) return false
     // Another replica may have recovered or finished a request since selection.
@@ -742,6 +752,10 @@ export class RequestRouter {
       const replica = other.models.get(candidate.modelName)
       if (replica && !replica.profile.supportsDecision && !disabledModelsStore.isDisabled(other.host, replica.name)) return false
     }
+    // Neither cache key captures exact input size, every content shape or
+    // changes in requested reasoning. Check the same rules as a fresh selection.
+    const current = analysis ?? this.analyzer.analyze(reqBody, scope, 'requirements')
+    if (!this.discovery.fitsNamedInput(candidate.modelInfo, current)) return false
     try {
       return this.load.canAcceptRequest(candidate.nodeHost)
     } catch {
@@ -749,24 +763,13 @@ export class RequestRouter {
     }
   }
 
-  /**
-   * Conversation fast-path: if the request carries a stable conversation id and
-   * we previously routed a similar turn in that thread, return the cached
-   * candidates without re-analyzing the request body or re-scoring candidates.
-   * Returns null on miss, forcing full routing (which then repopulates the
-   * cache for subsequent turns).
-   *
-   * shortcut: conversation content that changes model requirements mid-thread
-   * (e.g. suddenly adding images or code) is not re-detected on a cache hit —
-   * accepted because running threads rarely change model needs mid-conversation.
-   */
-  peekCachedRouting(reqBody: Record<string, unknown>, scope = 'chat'): RoutingCandidate[] | null {
+  peekCachedRouting(reqBody: Record<string, unknown>, scope = 'chat', analysis?: AnalysisResult): RoutingCandidate[] | null {
     if (!this.canCacheRanking(reqBody)) return null
     const key = this._conversationCacheKey(reqBody, scope)
     if (!key) return null
     const cached = this.#conversationCache.get(key)
     if (!cached || Date.now() - cached.cachedAt > ROUTING_CONV_TTL_MS) return null
-    if (!cached.candidates.every(c => this._canReuseCandidate(c))) return null
+    if (!cached.candidates.every(c => this._canReuseCandidate(c, reqBody, scope, analysis))) return null
     return cached.candidates
   }
 
@@ -880,10 +883,7 @@ export class RequestRouter {
     if (!decisionOnly && requestsThinking(requested)) {
       // Older servers can omit capability metadata. Keep pass-through as a
       // fallback when no eligible model advertises support for thinking.
-      const capable = candidates.filter(({ modelInfo: { profile } }) => {
-        const values = profile.thinking?.values
-        return Array.isArray(values) && values.length ? values.some(requestsThinking) : profile.supportsThinking
-      })
+      const capable = candidates.filter(({ modelInfo }) => supportsThinking(modelInfo.profile))
       if (capable.length) candidates = capable
       if (typeof requested === 'string') {
         const matching = capable.filter(({ modelInfo: { profile } }) => {

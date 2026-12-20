@@ -30,6 +30,8 @@ export class ModelProfile {
   capabilities: Set<string>
   parameters: number
   contextLength: number
+  /** The fallback used for scoring is not an advertised prompt limit. */
+  readonly contextLengthKnown: boolean
   supportsTools: boolean
   supportsVision: boolean
   supportsAudio: boolean
@@ -45,6 +47,7 @@ export class ModelProfile {
     this.capabilities = data.capabilities ?? new Set()
     this.parameters = data.parameters ?? 0
     this.contextLength = data.contextLength ?? 4096
+    this.contextLengthKnown = (data.contextLength ?? 0) > 0
     this.supportsTools = data.supportsTools ?? false
     this.supportsVision = data.supportsVision ?? false
     this.supportsAudio = data.supportsAudio ?? false

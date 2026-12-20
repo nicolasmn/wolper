@@ -147,7 +147,7 @@ export function updateOpenAICatalog(
     model.upstreamId = id
     model.capabilitiesDeclared = caps !== undefined
     model.owner = validName(entry.owned_by) ? entry.owned_by : 'openai-compatible'
-    model.created = positiveInt(entry.created) ? entry.created : undefined
+    model.created = Number.isSafeInteger(entry.created) && entry.created >= 0 ? entry.created : undefined
     model.lastSeen = now
     node.models.set(name, model)
     if (entry.loaded === true) {

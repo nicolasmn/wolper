@@ -170,8 +170,11 @@ export function setupOllamaRoutes(
     const results = await Promise.allSettled(
       reachableNodes.map(async node => {
         if (node.provider === 'openai') {
+          // Chat catalogs can report residency without an Ollama digest,
+          // lease or running context. Match the zero values of /api/ps.
           return node.loaded?.models.map(m => ({
-            name: m.name, model: m.name, size: m.size, size_vram: m.sizeVram, context_length: m.contextLength,
+            name: m.name, model: m.name, size: m.size, size_vram: m.sizeVram,
+            digest: '', expires_at: '0001-01-01T00:00:00Z', context_length: m.contextLength ?? 0,
           })) ?? []
         }
         const resp = await request(`${node.host}/api/ps`, {

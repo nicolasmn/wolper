@@ -99,7 +99,7 @@ describe('OpenAI-compatible nodes', () => {
       res.set('Retry-After', '17').status(status).json({ error: { message: 'provider-private diagnostic' } })
     })
     const { base, history } = await startRouter({ openaiNodes: [await start(app)] })
-    for (status of [400, 413, 422, 429, 503, 401]) {
+    for (status of [400, 404, 413, 422, 429, 503, 401]) {
       for (const stream of [false, true]) {
         const reply = await postJson(base, endpoint, { model: 'm', stream, messages: [{ role: 'user', content: 'hello' }] })
         expect(reply.status).toBe(status === 401 ? 502 : status)
@@ -111,6 +111,53 @@ describe('OpenAI-compatible nodes', () => {
         expect(history.getRecentRequests()[0]).toMatchObject({ status: 'failed', responseStatus: reply.status, attemptCount: 1 })
       }
     }
+  })
+
+  it('preserves a missing-model 404 when an Ollama model disappears between probes', async () => {
+    const app = ollamaWithModel('gone')
+    app.post(['/api/chat', '/api/generate'], (_req, res) => res.status(404).json({ error: 'private upstream detail' }))
+    const { base, history } = await startRouter({ ollamaNodes: [await start(app)] })
+    for (const stream of [false, true]) {
+      for (const path of ['/api/chat', '/api/generate']) {
+        const input = path === '/api/chat' ? { messages: [{ role: 'user', content: 'hi' }] } : { prompt: 'hi' }
+        const reply = await postJson(base, path, { model: 'gone', stream, ...input })
+        expect(reply.status).toBe(404)
+        expect(await reply.json()).toEqual({ error: 'Model not found' })
+        expect(history.getRecentRequests()[0]).toMatchObject({
+          responseStatus: 404, failureCategory: 'model_not_found', retryHint: 'no_retry', attemptCount: 1,
+        })
+      }
+    }
+  })
+
+  it.each(['/api/chat', '/api/generate'])('fails a truncated native %s stream without replaying or learning from it', async path => {
+    const app = ollamaWithModel('local')
+    const partial = path === '/api/chat' ? { message: { role: 'assistant', content: 'partial' } } : { response: 'partial' }
+    app.post(path, (_req, res) => {
+      res.type('application/x-ndjson').end(JSON.stringify({ model: 'local', ...partial, done: false }) + '\n')
+    })
+    const host = await start(app)
+    const { base, history, discovery, load } = await startRouter({ ollamaNodes: [host] })
+    const input = path === '/api/chat' ? { messages: [{ role: 'user', content: 'hi' }] } : { prompt: 'hi' }
+    const result = await postJson(base, path, { model: 'local', ...input })
+    const lines = (await result.text()).trim().split('\n').map(line => JSON.parse(line))
+    expect(lines).toEqual([{ model: 'local', ...partial, done: false }, { error: expect.any(String) }])
+    expect(history.getRecentRequests()[0]).toMatchObject({ status: 'failed', attemptCount: 1, retryHint: 'no_retry' })
+    expect(discovery.getNodes().get(host)?.models.get('local')?.totalRequests).toBe(0)
+    expect(load.getSnapshot()).toEqual({})
+  })
+
+  it.each(['/api/chat', '/api/generate'])('does not repeat a deliberate load request on %s', async path => {
+    const app = ollamaWithModel('local')
+    let loads = 0
+    app.post(path, (_req, res) => {
+      loads++
+      res.json({ model: 'local', done: true, done_reason: 'load' })
+    })
+    const { base } = await startRouter({ ollamaNodes: [await start(app)] })
+    const result = await postJson(base, path, { model: 'local', stream: false, keep_alive: '5m' })
+    expect(await result.json()).toMatchObject({ done: true, done_reason: 'load' })
+    expect(loads).toBe(1)
   })
 
   it('reserves an unloaded chat alias even when Ollama has a matching tag', async () => {
@@ -202,20 +249,47 @@ describe('OpenAI-compatible nodes', () => {
     }
   })
 
+  it.each(['embedding', 'speech'])('keeps %s replicas out of chat even when they share the exact model name', async capability => {
+    const model = 'shared:latest'
+    const ollama = express().use(express.json())
+    ollama.get('/api/tags', (_req, res) => res.json({ models: [{ name: model }] }))
+    ollama.post('/api/show', (_req, res) => res.json({ capabilities: [capability] }))
+    ollama.get('/api/ps', (_req, res) => res.json({ models: [{ name: model }] }))
+    ollama.post('/v1/embeddings', (_req, res) => res.json({ data: [{ embedding: [0.5] }] }))
+    ollama.post(['/api/chat', '/v1/chat/completions'], (_req, res) => res.sendStatus(400))
+    const studio = express()
+    studio.get('/v1/models', (_req, res) => res.json({ data: [{ id: 'm' }] }))
+    studio.post('/v1/chat/completions', (_req, res) => res.json({ choices: [{ message: { content: 'ok' } }] }))
+    const { base, history } = await startRouter({
+      ollamaNodes: [await start(ollama)],
+      openaiNodes: [{ url: await start(studio), models: { [model]: 'm' } }],
+    })
+    for (const path of ['/api/chat', '/v1/chat/completions']) {
+      const response = await postJson(base, path, { model, stream: false, messages: [{ role: 'user', content: 'hi' }] })
+      expect(response.status).toBe(200)
+      expect(history.getRecentRequests()[0]).toMatchObject({ candidateCount: 1 })
+    }
+    if (capability === 'embedding') {
+      const response = await postJson(base, '/v1/embeddings', { model, input: 'hi' })
+      expect(await response.json()).toMatchObject({ data: [{ embedding: [0.5] }] })
+    }
+  })
+
+  async function chatReplica(id: string, calls: string[], loaded?: boolean) {
+    const app = express().use(express.json())
+    app.get('/v1/models', (_req, res) => res.json({ data: [{ id, loaded }] }))
+    app.post('/v1/chat/completions', (req, res) => {
+      calls.push(req.body.model)
+      res.json({ choices: [{ message: { content: 'ok' } }] })
+    })
+    return start(app)
+  }
+
   it('selects a capable replica of a named alias for images, tools and long prompts', async () => {
     const calls: string[] = []
-    async function backend(id: string) {
-      const app = express().use(express.json())
-      app.get('/v1/models', (_req, res) => res.json({ data: [id === 'small' ? { id, loaded: true } : { id }] }))
-      app.post('/v1/chat/completions', (req, res) => {
-        calls.push(req.body.model)
-        res.json({ choices: [{ message: { content: 'ok' } }] })
-      })
-      return start(app)
-    }
     const { base, history } = await startRouter({ openaiNodes: [
-      { url: await backend('small'), models: { local: { id: 'small', contextLength: 128, capabilities: [] } } },
-      { url: await backend('large'), models: { local: { id: 'large', contextLength: 8192, capabilities: ['vision', 'tools'] } } },
+      { url: await chatReplica('small', calls, true), models: { local: { id: 'small', contextLength: 128, capabilities: [] } } },
+      { url: await chatReplica('large', calls), models: { local: { id: 'large', contextLength: 8192, capabilities: ['vision', 'tools'] } } },
     ] })
     for (const extra of [
       { messages: [{ role: 'user', content: 'caption', images: ['iVBORw0KGgo='] }] },
@@ -229,6 +303,82 @@ describe('OpenAI-compatible nodes', () => {
       expect(history.getRecentRequests()[0]).toMatchObject({ candidateCount: 1 })
     }
     expect(calls).toEqual(['large', 'large', 'large'])
+  })
+
+  it('routes explicit reasoning to the replica declaring thinking on both chat APIs', async () => {
+    const calls: string[] = []
+    const { base } = await startRouter({ openaiNodes: [
+      { url: await chatReplica('plain', calls, true), models: { local: { id: 'plain', capabilities: [] } } },
+      { url: await chatReplica('unknown', calls, true), models: { local: 'unknown' } },
+      { url: await chatReplica('thinker', calls), models: { local: { id: 'thinker', capabilities: ['thinking'] } } },
+    ] })
+    const body = { model: 'local', stream: false, messages: [{ role: 'user', content: 'hi' }] }
+    expect((await postJson(base, '/api/chat', { ...body, think: true })).ok).toBe(true)
+    expect((await postJson(base, '/v1/chat/completions', { ...body, reasoning_effort: 'high' })).ok).toBe(true)
+    expect(calls).toEqual(['thinker', 'thinker'])
+  })
+
+  it('ignores a rejected router when checking for a known thinking replica', async () => {
+    const calls: string[] = []
+    const rejected = express()
+    rejected.get('/v1/models', (_req, res) => res.set('X-WoLper', '1').json({ data: [{ id: 'm' }] }))
+    const { base } = await startRouter({ openaiNodes: [
+      { url: await chatReplica('unknown', calls), models: { local: 'unknown' } },
+      { url: await start(rejected), mac: 'aa:bb:cc:dd:ee:ff', models: { local: { id: 'm', capabilities: ['thinking'] } } },
+    ] })
+    const reply = await postJson(base, '/api/chat', {
+      model: 'local', messages: [{ role: 'user', content: 'hi' }], stream: false, think: true,
+    })
+    expect(reply.ok).toBe(true)
+    expect(calls).toEqual(['unknown'])
+  })
+
+  it('respects a known context limit even if the server advertises no capabilities', async () => {
+    const calls: string[] = []
+    const { base } = await startRouter({
+      openaiNodes: [{ url: await chatReplica('m', calls), models: { local: { id: 'm', contextLength: 128 } } }],
+    })
+    const body = { model: 'local', stream: false, messages: [{ role: 'user', content: 'x'.repeat(1200) }] }
+    expect((await postJson(base, '/v1/chat/completions', body)).status).toBe(503)
+    expect((await postJson(base, '/api/chat', body)).status).toBe(503)
+    expect(calls).toEqual([])
+  })
+
+  it('only treats an advertised Ollama window as a hard limit on named chat', async () => {
+    const app = express().use(express.json())
+    app.get('/api/tags', (_req, res) => res.json({ models: [{ name: 'unknown' }, { name: 'limited' }] }))
+    app.post('/api/show', (req, res) => res.json({
+      model_info: req.body.name === 'limited' ? { 'llama.context_length': 4096 } : {},
+    }))
+    app.get('/api/ps', (_req, res) => res.json({ models: [] }))
+    app.post('/api/chat', (_req, res) => res.json({ message: { content: 'ok' }, done: true }))
+    const { base } = await startRouter({ ollamaNodes: [await start(app)] })
+    const body = { stream: false, messages: [{ role: 'user', content: 'x'.repeat(17000) }] }
+    expect((await postJson(base, '/api/chat', { ...body, model: 'unknown' })).status).toBe(200)
+    expect((await postJson(base, '/api/chat', { ...body, model: 'limited' })).status).toBe(503)
+  })
+
+  it.each(['signal', 'conversation'])('checks input requirements on %s cache hits', async cache => {
+    const calls: string[] = []
+    const model = { id: 'm', context_length: 128, capabilities: [] }
+    const app = express().use(express.json())
+    app.get('/v1/models', (_req, res) => res.json({ data: [model] }))
+    app.post('/v1/chat/completions', (req, res) => {
+      calls.push(req.body.messages[0].content)
+      res.json({ choices: [{ message: { content: 'ok' } }] })
+    })
+    const { base, discovery } = await startRouter({ openaiNodes: [{ url: await start(app) }] })
+    const send = (content: string, effort = 'none') => postJson(base, '/v1/chat/completions', {
+      ...(cache === 'conversation' && { conversation_id: 'thread' }),
+      model: 'm', stream: false, messages: [{ role: 'user', content }], reasoning_effort: effort,
+    })
+    expect((await send('hi')).status).toBe(200)
+    expect((await send('x'.repeat(1200))).status).toBe(503)
+    expect((await send('hi', 'high')).status).toBe(503)
+    model.context_length = 1
+    await discovery.performProbe()
+    expect((await send('hi there')).status).toBe(503)
+    expect(calls).toEqual(['hi'])
   })
 
   it('advertises the capabilities of enabled replicas under one name in both catalogs', async () => {
@@ -575,6 +725,50 @@ describe('OpenAI-compatible nodes', () => {
     expect(load.getSnapshot()).toEqual({})
   })
 
+  it.each(['/api/chat', '/api/generate'])('keeps render-only requests on Ollama for %s', async endpoint => {
+    const ollama = ollamaWithModel('preview:latest')
+    ollama.post(endpoint, (req, res) => res.json({
+      model: req.body.model, done: false,
+      _debug_info: req.body._debug_render_only ? { rendered_template: 'hello' } : undefined,
+    }))
+    const studio = express()
+    studio.get('/v1/models', (_req, res) => res.json({ data: [{ id: 'preview' }] }))
+    let generated = false
+    studio.post('/v1/chat/completions', (_req, res) => {
+      generated = true
+      res.sendStatus(400)
+    })
+    const { base } = await startRouter({ ollamaNodes: [await start(ollama)], openaiNodes: [await start(studio)] })
+    const input = endpoint === '/api/generate' ? { prompt: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] }
+    const reply = await postJson(base, endpoint, { model: 'preview', _debug_render_only: true, ...input })
+    expect(generated).toBe(false)
+    expect(reply.headers.get('content-type')).toMatch(/^application\/json/)
+    expect(await reply.json()).toMatchObject({ model: 'preview:latest', _debug_info: { rendered_template: 'hello' } })
+  })
+
+  it.each([
+    { indexes: [0], status: 502 },
+    { indexes: [0, 0], status: 502 },
+    { indexes: [0, 2], status: 502 },
+    { indexes: [0, 1, 2], status: 502 },
+    { indexes: [0, 1], missingMessage: true, status: 502 },
+    { indexes: [1, 0], status: 200 },
+  ])('validates non-streaming OpenAI choices $indexes with status $status', async ({ indexes, status, missingMessage }) => {
+    const app = express().use(express.json())
+    const choices = indexes.map(index => ({
+      index, finish_reason: 'stop', message: missingMessage && index === 1 ? null : { content: String(index) },
+    }))
+    app.get('/v1/models', (_req, res) => res.json({ data: [{ id: 'm' }] }))
+    app.post('/v1/chat/completions', (_req, res) => res.json({ choices }))
+    const { base } = await startRouter({ openaiNodes: [await start(app)] })
+    const reply = await postJson(base, '/v1/chat/completions', {
+      model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: false, n: 2,
+    })
+    expect(reply.status).toBe(status)
+    if (reply.ok) expect(await reply.json()).toMatchObject({ choices })
+    else expect(await reply.json()).toHaveProperty('error.type', 'server_error')
+  })
+
   it.each([
     { scenario: 'missing second choice', finished: [0], startedSecond: false, done: false, success: false },
     { scenario: 'interrupted second choice', finished: [0], startedSecond: true, done: false, success: false },
@@ -709,6 +903,50 @@ describe('OpenAI-compatible nodes', () => {
       }
       expect(attempts).toBe(2)
     } finally { delete process.env.TEST_CHAT_KEY }
+  })
+
+  it.each([false, true])('preserves numeric tool arguments on the Ollama wire with stream=%s', async stream => {
+    const app = express().use(express.json())
+    const args = '{"id":9007199254740993,"values":[-9223372036854775808,1.23000000000000001]}'
+    app.get('/v1/models', (_req, res) => res.json({ data: [{ id: 'm', capabilities: ['tools'] }] }))
+    app.post('/v1/chat/completions', (req, res) => {
+      const call = (fragment: string, name = '') => ({ tool_calls: [{ index: 0, function: { name, arguments: fragment } }] })
+      if (!req.body.stream) return res.json({ choices: [{ message: call(args, 'lookup'), finish_reason: 'tool_calls' }] })
+      res.type('text/event-stream')
+      for (const delta of [call(args.slice(0, 12), 'lookup'), call(args.slice(12))]) {
+        res.write('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\n')
+      }
+      res.end('data: [DONE]\n\n')
+    })
+    const { base } = await startRouter({ openaiNodes: [await start(app)] })
+    const reply = await postJson(base, '/api/chat', { model: 'm', stream, messages: [{ role: 'user', content: 'lookup' }] })
+    expect(await reply.text()).toContain('"arguments":' + args)
+  })
+
+  it('keeps large tool IDs exact when Ollama history is sent back to an OpenAI server', async () => {
+    const app = express().use(express.json())
+    const args = '{"id":9007199254740993}'
+    let payload: unknown
+    app.get('/v1/models', (_req, res) => res.json({ data: [{ id: 'm' }] }))
+    app.post('/v1/chat/completions', (req, res) => {
+      payload = req.body
+      res.json({ choices: [{ message: { content: 'ok' } }] })
+    })
+    const { base } = await startRouter({ openaiNodes: [await start(app)] })
+    const result = await fetch(base + '/api/chat', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: `{"model":"m","stream":false,"options":{"num_predict":42},"messages":[
+        {"role":"assistant","tool_calls":[{"id":"c","function":{"name":"lookup","arguments":${args}}}]},
+        {"role":"tool","tool_name":"lookup","content":"found"}
+      ]}`,
+    })
+    expect(await result.json()).toMatchObject({ message: { content: 'ok' } })
+    expect(payload).toMatchObject({
+      max_tokens: 42, messages: [
+        { tool_calls: [{ function: { arguments: args } }] },
+        { tool_call_id: 'c' },
+      ],
+    })
   })
 
   it('streams Ollama chat by default before generation finishes, then emits assembled calls and one final usage record', async () => {
@@ -997,6 +1235,38 @@ describe('OpenAI-compatible nodes', () => {
     } finally {
       delete process.env.TEST_CHAT_KEY
     }
+  })
+
+  it('returns integer creation times for aliases, virtual models and incomplete catalogs', async () => {
+    const app = express()
+    app.get('/v1/models', (_req, res) => res.json({ data: [
+      { id: 'vendor/m', created: 0 }, { id: 'known', created: 1714314000 }, { id: 'unknown' },
+    ] }))
+    const { base } = await startRouter({ openaiNodes: [
+      { url: await start(app), models: { local: 'vendor/m', known: 'known', unknown: 'unknown' } },
+    ] })
+    expect(await (await fetch(base + '/v1/models')).json()).toMatchObject({
+      data: expect.arrayContaining([
+        expect.objectContaining({ id: 'local', created: 0 }),
+        expect.objectContaining({ id: 'known', created: 1714314000 }),
+        expect.objectContaining({ id: 'unknown', created: 0 }),
+        expect.objectContaining({ id: 'auto', created: 0 }),
+      ]),
+    })
+  })
+
+  it('returns Ollama process fields even when a loaded chat model omits its residency details', async () => {
+    const app = express()
+    app.get('/v1/models', (_req, res) => res.json({ data: [
+      { id: 'm', loaded: true }, { id: 'other', loaded: true, context_length: 4096 },
+    ] }))
+    const { base } = await startRouter({ openaiNodes: [await start(app)] })
+    expect(await (await fetch(base + '/api/ps')).json()).toMatchObject({
+      models: [
+        { name: 'm', model: 'm', size: 0, size_vram: 0, digest: '', expires_at: '0001-01-01T00:00:00Z', context_length: 0 },
+        { name: 'other', context_length: 4096 },
+      ],
+    })
   })
 
   it('updates chat aliases and residency from Studio without trying Ollama metadata endpoints', async () => {
