@@ -22,7 +22,7 @@ header {
   flex-wrap: wrap;
 }
 
-.logo { font-weight: 650; font-size: 1.125rem; letter-spacing: -0.03em; }
+.logo { font-weight: 700; font-size: 1.25rem; letter-spacing: -0.035em; }
 .connection { margin-inline-start: auto; gap: 1.25rem; }
 .updated, .scan-text { font-size: 0.8125rem; color: var(--muted); }
 .updated { gap: 0.45rem; }
@@ -193,8 +193,8 @@ footer { display: none; }
 @media (max-width: 38rem) {
   footer { display: block; margin-block-start: 1.25rem; text-align: center; font-size: 0.75rem; color: var(--muted); }
   .topbar { min-block-size: 3.75rem; }
-  .logo { font-size: 1rem; gap: 0.35rem; }
-  .logo img { width: 29px; height: 29px; }
+  .logo { font-size: 1.125rem; gap: 0.35rem; }
+  .logo img { width: 40px; height: 40px; }
   main { padding-block-start: 1.125rem; }
   .overview { display: grid; grid-template-columns: 1fr auto; gap: 0 0.5rem; margin-block-end: 1rem; }
   .overview .rescan-btn { grid-column: 2; grid-row: 1 / 3; padding-inline: 0.8rem; }

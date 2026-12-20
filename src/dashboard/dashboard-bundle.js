@@ -978,7 +978,7 @@ var G=globalThis,K=G.ShadowRoot&&(G.ShadyCSS===void 0||G.ShadyCSS.nativeShadow)&
       <header id="dashboard">
         <div class="topbar" id="overview">
           <div class="logo">
-            <img src="/dashboard-assets/logo.svg" alt="" width="34" height="34" />
+            <img src="/dashboard-assets/wolper.png" alt="" width="44" height="44" />
             WoLper
           </div>
           <dashboard-navigation

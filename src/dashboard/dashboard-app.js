@@ -415,7 +415,7 @@ export class RouterDashboard extends LitElement {
       <header id="dashboard">
         <div class="topbar" id="overview">
           <div class="logo">
-            <img src="/dashboard-assets/logo.svg" alt="" width="34" height="34" />
+            <img src="/dashboard-assets/wolper.png" alt="" width="44" height="44" />
             WoLper
           </div>
           <dashboard-navigation
