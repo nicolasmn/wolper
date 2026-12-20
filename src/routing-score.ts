@@ -11,7 +11,7 @@
 // (never a free full-marks default) and blended with real measurements as
 // samples accumulate.
 
-import { predictDuration, type InferencePlan } from './inference-plan.js'
+import { planInference, predictDuration, type InferencePlan } from './inference-plan.js'
 import type { AnalysisResult } from './request-analyzer.js'
 import type { LoadedModel, LoadedState, ModelInfo, ModelProfile } from './models.js'
 import type { CloudUsage } from './cloud-usage.js'
@@ -272,11 +272,27 @@ export function fitsContext(contextLength: number, analysis: AnalysisResult, out
 function fitsCapabilities(profile: ModelProfile, analysis: AnalysisResult): boolean {
   return (!analysis.needsTools || profile.supportsTools) &&
     (!analysis.needsVision || profile.supportsVision) &&
-    (!analysis.needsAudio || profile.supportsAudio)
+    (!analysis.needsAudio || profile.supportsAudio) &&
+    (!analysis.needsAudioOutput || analysis.native || profile.capabilities.has('audio-output'))
+}
+
+function canTruncateInput(model: ModelInfo, analysis: AnalysisResult): boolean {
+  // The local compaction handler owns the retry even for Ollama cloud-backed models.
+  return !!analysis.allowInputTruncation && !model.upstreamId &&
+    (analysis.endpointType === 'responses-compact' || !model.profile.isRemote)
+}
+
+/** Use the same learned input estimate and explicit budgets for live and sleeping models. */
+export function fitsAdaptiveContext(model: ModelInfo, analysis: AnalysisResult, plan?: InferencePlan): boolean {
+  const max = model.profile.contextLength
+  if (max <= 0) return true
+  const input = canTruncateInput(model, analysis) ? 0 : (plan ?? planInference(model, analysis, undefined, true, false)).input
+  return Math.max(analysis.explicitContext ?? 0, analysis.maxOutputTokens + input) <= max
 }
 
 function fitsModelContext(model: ModelInfo, analysis: AnalysisResult): boolean {
   const { profile, upstreamId } = model
+  if (canTruncateInput(model, analysis)) return true
   if (upstreamId && !profile.contextLengthKnown) return true
   return fitsContext(profile.contextLength, analysis, upstreamId ? analysis.maxOutputTokens : 0)
 }
@@ -307,6 +323,7 @@ export function fitsVirtualInput(model: ModelInfo, analysis: AnalysisResult, ali
   const { profile } = model
   if (profile.supportsDecision !== decisionOnly) return false
   if (analysis.needsEmbeddings ? !profile.isEmbedding : profile.isEmbedding || profile.isSpeechSynthesis) return false
+  if (analysis.needsEmbeddings && alias === 'auto-local' && profile.isRemote) return false
   if (!fitsCapabilities(profile, analysis) || !fitsModelContext(model, analysis)) return false
   if (alias === 'auto-think' && !supportsThinking(profile)) return false
   return decisionOnly || thinkingInputFit(model, analysis) !== 'incompatible'

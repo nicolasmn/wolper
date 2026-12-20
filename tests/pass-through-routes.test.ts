@@ -64,7 +64,9 @@ async function startInference(upstreamBase: string, model: string, selector: 'se
   app.use(express.json())
   const router = {
     analyzeRequest: jest.fn(() => ({ endpointType: selector === 'selectForChat' ? 'chat' : 'responses' })),
-    [selector]: jest.fn(() => [{ nodeHost: upstreamBase, modelName: model }]),
+    [selector]: jest.fn(() => [{
+      nodeHost: upstreamBase, modelName: model, modelInfo: new ModelInfo(model, 'test', 0, new ModelProfile()),
+    }]),
   } as unknown as RequestRouter
   createRoutes(app, createDiscoveryManager(upstreamBase, model), createLoadManager(), router, history)
   routerServer = http.createServer(app)
@@ -113,6 +115,11 @@ describe('native pass-through routes', () => {
   ] as const)('forwards the upstream %s %s response with status %i', async (method, path, status, body, reply) => {
     let forwarded: unknown
     upstreamServer = await listen(async (req, res) => {
+      if (req.url === '/api/tags' || req.url === '/api/ps') {
+        res.setHeader('content-type', 'application/json')
+        res.end('{"models":[]}')
+        return
+      }
       forwarded = { method: req.method, path: req.url, body: await readJson(req) }
       res.statusCode = status
       if (reply) res.setHeader('content-type', 'application/json')
@@ -292,7 +299,7 @@ describe('native pass-through routes', () => {
     const response = await postJson(routerBase, '/v1/responses', { model: 'auto', previous_response_id: 'resp_prev', input: 'hi' })
     const json = await response.json()
     expect(response.status).toBe(400)
-    expect(json.param).toBe('previous_response_id')
+    expect(json.error.param).toBe('previous_response_id')
     expect(upstreamCalls).toBe(0)
   })
 })

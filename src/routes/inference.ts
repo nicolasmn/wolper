@@ -2,8 +2,10 @@ import type { Application } from 'express'
 import { createLogger } from '../logger.js'
 import { isNativeGeneration } from '../reasoning.js'
 import type { RouteDeps } from '../app.js'
+import { EncodedBodyError } from './zstd-body.js'
 import {
   handleSelectionError,
+  InvalidJsonBody,
   isAbortError,
   isResidencyRequest,
   makeRequestId,
@@ -15,8 +17,8 @@ import {
 
 interface InferenceRoute {
   endpoint: string
-  task: 'chat' | 'messages' | 'responses' | 'embeddings' | 'generate' | 'systemone'
-  select: 'selectForChat' | 'selectForResponses' | 'selectForEmbeddings' | 'selectForSystemone'
+  task: 'chat' | 'completions' | 'messages' | 'responses' | 'responses-compact' | 'embeddings' | 'generate' | 'systemone'
+  select: 'selectForChat' | 'selectForCompletions' | 'selectForResponses' | 'selectForEmbeddings' | 'selectForSystemone'
   stream?: 'sse' | 'upstream' | 'ndjson'
   tokens: (result: unknown) => number
   content?: (result: unknown) => unknown
@@ -36,8 +38,17 @@ const routes: InferenceRoute[] = [
     successLog: 'Chat completion successful',
   },
   {
+    endpoint: '/v1/completions', task: 'completions', select: 'selectForCompletions', stream: 'sse',
+    tokens: usage('completion_tokens'), content: r => (r as { choices?: { text?: string }[] })?.choices?.[0]?.text,
+    successLog: 'Text completion successful',
+  },
+  {
     endpoint: '/v1/responses', task: 'responses', select: 'selectForResponses', stream: 'sse',
     tokens: usage('output_tokens'), successLog: 'Responses request successful',
+  },
+  {
+    endpoint: '/v1/responses/compact', task: 'responses-compact', select: 'selectForResponses',
+    tokens: usage('output_tokens'), successLog: 'Responses compaction successful',
   },
   {
     endpoint: '/v1/messages', task: 'messages', select: 'selectForChat', stream: 'upstream',
@@ -70,15 +81,34 @@ const routes: InferenceRoute[] = [
   },
 ]
 
+function invalidOpenAIRequest(param: string | null, message: string) {
+  return { error: { message, type: 'invalid_request_error', param, code: null } }
+}
+
 function invalidRequest(task: InferenceRoute['task'], body: Record<string, unknown>) {
   if (task === 'messages' && !body.max_tokens) {
     return { error: 'max_tokens is required', type: 'invalid_request_error', param: 'max_tokens' }
   }
-  if (task === 'responses' && body.previous_response_id) {
-    return {
-      error: 'previous_response_id is not supported by this router. Start a new stateless request.',
-      param: 'previous_response_id',
+  if ((task === 'completions' || task === 'responses-compact') &&
+      (typeof body.model !== 'string' || !body.model.trim())) {
+    return invalidOpenAIRequest('model', 'model is required and must be a non-empty string')
+  }
+  if (task === 'completions' && typeof body.prompt !== 'string') {
+    return invalidOpenAIRequest('prompt', 'prompt must be a string')
+  }
+  if (task === 'responses' || task === 'responses-compact') {
+    for (const param of ['previous_response_id', 'conversation']) {
+      if (body[param] != null) {
+        return invalidOpenAIRequest(param, `${param} is not supported. Send relevant history in input.`)
+      }
     }
+  }
+  if (task === 'responses-compact' && typeof body.input !== 'string' &&
+      (!Array.isArray(body.input) || body.input.length === 0)) {
+    return invalidOpenAIRequest('input', 'input must be a string or a non-empty array')
+  }
+  if ((task === 'completions' || task === 'responses-compact') && body.stream != null && typeof body.stream !== 'boolean') {
+    return invalidOpenAIRequest('stream', 'stream must be a boolean')
   }
 }
 
@@ -87,6 +117,7 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
   for (const route of routes) {
     const { task, endpoint } = route
     const native = isNativeGeneration(endpoint)
+    const ollamaOnly = task === 'completions' || task === 'responses-compact'
     const label = task[0].toUpperCase() + task.slice(1)
     const logger = createLogger(native ? 'ollama' : task)
     const selectionErrorMessage = native ? `${endpoint} model selection failed` : `${label} model selection error`
@@ -102,7 +133,9 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
 
       try {
         if (native) logger.info({ requestId, endpoint }, 'Incoming Ollama native request')
-        const { body: reqBody, raw } = await readJsonBody(req)
+        const { body: reqBody, raw } = await readJsonBody(req, {
+          strict: true, acceptZstd: task === 'responses' || task === 'responses-compact', signal,
+        })
         const invalid = invalidRequest(task, reqBody)
         if (invalid) {
           res.status(400).json(invalid)
@@ -116,12 +149,18 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
         const bufferedRender = renderOnly && openAIChat && reqBody.stream === true
         const streaming = !renderOnly && (route.stream === 'ndjson' ? reqBody.stream !== false : !!(route.stream && reqBody.stream))
         // Decision requests must always validate capability and criteria limits.
-        const cached = native || renderOnly || task === 'systemone' ? null :
+        const cached = native || ollamaOnly || renderOnly || task === 'systemone' ? null :
           requestRouter.peekCachedRouting?.(reqBody, task) ?? requestRouter.peekSignalCache?.(reqBody, task)
         const endpointType = task === 'messages' ? 'chat' : task
         const analysis = cached ? undefined : requestRouter.analyzeRequest(reqBody, task)
         if (analysis && task !== 'systemone' && task !== 'embeddings') {
           analysis.native = native
+          if (ollamaOnly) analysis.requiresOllama = true
+          if (task === 'responses-compact') {
+            // Ollama's standalone handler always returns JSON and generates its summary through a tool call.
+            analysis.isStreaming = false
+            analysis.needsTools = true
+          }
           if (native || renderOnly) {
             analysis.isStreaming = streaming
             // Empty requests control residency. Raw prompts, templates, token
@@ -159,6 +198,20 @@ export function setupInferenceRoutes(app: Application, deps: RouteDeps): void {
         }
         if (!res.headersSent) res.status(503).json({ error: native ? 'All models failed' : 'All upstream nodes failed' })
       } catch (error) {
+        if (error instanceof EncodedBodyError) {
+          res.status(error.status).json(invalidOpenAIRequest(null, error.message))
+          return
+        }
+        if (error instanceof InvalidJsonBody) {
+          const { message } = error
+          const type = 'invalid_request_error'
+          res.status(400).json(
+            native ? { error: message } : task === 'messages'
+              ? { type: 'error', error: { message, type } }
+              : { error: { message, type, param: null, code: null } },
+          )
+          return
+        }
         if (!native) return next(error)
         const err = error as RouterError
         if (isAbortError(err) || signal.aborted) finishAborted(history, requestId)

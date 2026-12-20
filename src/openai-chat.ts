@@ -1,5 +1,6 @@
 import { openAIEffort } from './reasoning.js'
 import type { ModelInfo } from './models.js'
+import { writeSseFrame, type SseFrame } from './sse-framing.js'
 
 /** Translate only at the provider boundary. Every attempt starts with the
  *  original request so a fallback to Ollama retains all native options. */
@@ -181,14 +182,13 @@ function ollamaChunk(endpoint: string, message: Message, logprobs?: Choice['logp
 /** Decode one SSE event at a time, keeping framing, aliases and the final
  *  usage event consistent for both downstream protocols. */
 export class OpenAIChatStream {
-  private data: string[] = []
-  private firstLine = true
   private calls = new Map<number, ToolCall>()
   private usage?: Completion['usage']
   private readonly expectedChoices: number
   private readonly finishReasons = new Map<number, string>()
   private hasChoice = false
   private finished = false
+  private hasUsageTrailer = false
 
   error?: Error
 
@@ -197,6 +197,7 @@ export class OpenAIChatStream {
     private endpoint: string,
     private observe: (event: Body) => void,
     n?: unknown,
+    private requireUsageTrailer = false,
   ) {
     this.expectedChoices = chatChoiceCount(endpoint, n)
   }
@@ -212,24 +213,22 @@ export class OpenAIChatStream {
       'data: ' + JSON.stringify({ error: { message, type: 'server_error' } }) + '\n\n'
   }
 
-  // A blank line ends an SSE event. A null line flushes the last event at EOF.
-  push(line: string | null): string {
+  push(frame: SseFrame): string {
     if (this.done) return ''
-    if (this.firstLine) {
-      this.firstLine = false
-      if (line?.startsWith('\uFEFF')) line = line.slice(1)
-    }
-    if (line && line !== '\r') {
-      if (line.startsWith(':')) return this.native ? '' : ': heartbeat\n\n'
-      if (line.startsWith('data:')) this.data.push(line.slice(5).trim())
-      return ''
-    }
-    const payload = this.data.join('\n')
-    this.data = []
+    if (frame.heartbeat) return this.native ? '' : writeSseFrame(frame)
+    if (frame.event === 'error' || (this.requireUsageTrailer && !frame.complete)) return this.fail()
     try {
-      if (payload === '[DONE]') return this.finish()
-      const output = payload ? this.accept(JSON.parse(payload)) : ''
-      return line === null ? output + this.finish(true) : output
+      if (frame.data?.trim() === '[DONE]') return this.finish(!frame.complete)
+      return frame.data ? this.accept(JSON.parse(frame.data)) : ''
+    } catch {
+      return this.fail()
+    }
+  }
+
+  end(): string {
+    if (this.done) return ''
+    try {
+      return this.finish(true)
     } catch {
       return this.fail()
     }
@@ -241,8 +240,13 @@ export class OpenAIChatStream {
   }
 
   private accept(event: Completion & Body): string {
-    if (event.error || !Array.isArray(event.choices)) throw new Error('Invalid chat event')
+    if (event.error != null || event.type === 'error' || !Array.isArray(event.choices)) throw new Error('Invalid chat event')
     if (event.usage) this.usage = event.usage
+    if (this.requireUsageTrailer && event.choices.length === 0 && this.finishReasons.size === this.expectedChoices) {
+      const { prompt_tokens, completion_tokens } = event.usage ?? {}
+      this.hasUsageTrailer = typeof prompt_tokens === 'number' && Number.isSafeInteger(prompt_tokens) && prompt_tokens >= 0 &&
+        typeof completion_tokens === 'number' && Number.isSafeInteger(completion_tokens) && completion_tokens >= 0
+    }
     for (const choice of event.choices) {
       const index = choiceIndex(choice, this.expectedChoices)
       this.hasChoice = true
@@ -273,9 +277,10 @@ export class OpenAIChatStream {
   private finish(atEof = false): string {
     if (this.finished) return ''
     this.finished = true
-    // Some single-choice servers send only [DONE]. At EOF or with multiple
-    // choices require a finish reason for every requested index.
-    if (!this.hasChoice || ((atEof || this.expectedChoices > 1) && this.finishReasons.size !== this.expectedChoices)) {
+    // Ollama promises both trailers when requested. Compatible servers may
+    // finish at EOF once every choice has supplied a finish reason.
+    if (!this.hasChoice || (this.requireUsageTrailer && (atEof || !this.hasUsageTrailer)) ||
+        ((atEof || this.expectedChoices > 1) && this.finishReasons.size !== this.expectedChoices)) {
       throw new Error('Incomplete chat stream')
     }
     if (!this.native) return 'data: [DONE]\n\n'

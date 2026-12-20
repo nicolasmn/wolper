@@ -1550,7 +1550,7 @@ describe('OpenAI-compatible nodes', () => {
     expect(await (await fetch(base + '/v1/models')).json()).toMatchObject({
       object: 'list',
       data: expect.arrayContaining([
-        expect.objectContaining({ id: 'local:latest', owned_by: 'ollama' }),
+        expect.objectContaining({ id: 'local:latest', owned_by: 'library' }),
         expect.objectContaining({ id: 'org/model:Q4', owned_by: 'studio', capabilities: ['completion'] }),
         expect.objectContaining({ id: 'auto', owned_by: 'wolper' }),
       ]),

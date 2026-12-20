@@ -1,6 +1,6 @@
 // request-router.ts - Selects inference nodes and models for each request
 import { setImmediate as setImmediateAsync } from 'node:timers/promises'
-import { RequestAnalyzer, bodyHasImages, latestUserText } from './request-analyzer.js'
+import { RequestAnalyzer, bodyHasImages, latestUserText, requestedOutputTokens } from './request-analyzer.js'
 import type { AnalysisResult } from './request-analyzer.js'
 import { createLogger } from './logger.js'
 import type { DiscoveryManager } from './discovery-manager.js'
@@ -16,13 +16,14 @@ import {
   computeEvictionSignal,
   computeWarmSignal,
   estimateFootprint,
+  fitsAdaptiveContext,
   fitsVirtualInput,
   scoreCandidate,
   supportsThinking,
 } from './routing-score.js'
 import { planInference, type InferencePlan } from './inference-plan.js'
 import { EffortClassifier } from './effort-classifier.js'
-import { requestsThinking } from './reasoning.js'
+import { clientThinking, requestsThinking } from './reasoning.js'
 import { OPENAI_WAKE_TIMEOUT_MS, supportsOpenAIChat, supportsRequest } from './openai-node.js'
 import { tuningDefaults, type TuningSettings } from './router-settings.js'
 import type { ScoreBreakdown } from './routing-score.js'
@@ -30,6 +31,8 @@ import type { ScoreBreakdown } from './routing-score.js'
 const logger = createLogger('router')
 
 export { VIRTUAL_MODELS }
+
+export type AudioTaskType = 'speech' | 'transcription' | 'translation'
 
 const STALE_SCAN_THRESHOLD_MS = 5 * 60 * 1000
 
@@ -67,7 +70,7 @@ function extractConversationId(reqBody: Record<string, unknown>): string | null 
 }
 
 /** Cheap capability signals that can be read without scanning message text. */
-function cheapSignals(reqBody: Record<string, unknown>): {
+function cheapSignals(reqBody: Record<string, unknown>, scope: string): {
   stream: boolean
   maxTokensBucket: number
   tools: boolean
@@ -76,9 +79,7 @@ function cheapSignals(reqBody: Record<string, unknown>): {
   needsAudio: boolean
 } {
   const stream = Boolean(reqBody.stream)
-  const maxTokens = Number(
-    (reqBody.max_completion_tokens as number) ?? (reqBody.max_tokens as number),
-  ) || 0
+  const maxTokens = requestedOutputTokens(reqBody, scope)
   const maxTokensBucket = Math.floor(maxTokens / ROUTING_TOKEN_BUCKET) * ROUTING_TOKEN_BUCKET
   const tools = Array.isArray(reqBody.tools) && (reqBody.tools as unknown[]).length > 0
   const messages = Array.isArray(reqBody.messages) ? (reqBody.messages as unknown[]) : []
@@ -273,7 +274,7 @@ export class RequestRouter {
         logger.info({ model }, 'Node came online after WoL — routing request')
         return candidates
       }
-      if (waitingForOpenAI && !this.discovery.isChatWakePending(model, analysis)) return null
+      if (waitingForOpenAI && !this.discovery.isChatWakePending(model, analysis, this.tuning.adaptiveContext)) return null
     }
     logger.warn({ model, timeout }, 'WoL wait timed out before the requested model was ready')
     return null
@@ -293,7 +294,8 @@ export class RequestRouter {
     const candidates = this._selectCandidates(model, analysis, reqBody, options)
     if (candidates) return candidates
 
-    const woken = this.discovery.tryWakeNodesForRequest(model, analysis, options)
+    const adaptiveContext = this.tuning.adaptiveContext && analysis.native !== undefined
+    const woken = this.discovery.tryWakeNodesForRequest(model, analysis, { ...options, adaptiveContext })
     if (!woken) return null
 
     logger.info({ model }, 'No live candidates — WoL triggered, waiting for node to wake')
@@ -317,7 +319,9 @@ export class RequestRouter {
     const model = original.forcedModel ? original.modelName : original.selectionAlias ?? original.modelName
     let candidates: RoutingCandidate[] | null
     if (wake) {
-      if (!this.discovery.tryWakeNodesForRequest(model, request, { excludedHosts: rejectedHosts })) return null
+      if (!this.discovery.tryWakeNodesForRequest(model, request, {
+        excludedHosts: rejectedHosts, adaptiveContext: this.tuning.adaptiveContext,
+      })) return null
       candidates = await this._waitForWol(model, request, body, signal, {}, rejectedHosts)
     } else {
       candidates = this._selectCandidates(model, request, body, {}, { requireFit: false, rejectedHosts })
@@ -328,6 +332,10 @@ export class RequestRouter {
 
   selectForChat(body: Record<string, unknown>, signal?: AbortSignal, options?: SelectionOptions, analysis?: AnalysisResult) {
     return this.selectCached('chat', body, signal, options, analysis)
+  }
+
+  selectForCompletions(body: Record<string, unknown>, signal?: AbortSignal, _options?: SelectionOptions, analysis?: AnalysisResult) {
+    return this.selectCached('completions', body, signal, undefined, analysis)
   }
 
   selectForEmbeddings(body: Record<string, unknown>, signal?: AbortSignal, _options?: SelectionOptions, analysis?: AnalysisResult) {
@@ -416,7 +424,7 @@ export class RequestRouter {
   }
 
   private async selectCached(
-    task: 'chat' | 'responses' | 'embeddings',
+    task: 'chat' | 'completions' | 'responses' | 'embeddings',
     reqBody: Record<string, unknown>,
     signal?: AbortSignal,
     options?: SelectionOptions,
@@ -424,8 +432,10 @@ export class RequestRouter {
     analysis?: AnalysisResult,
   ): Promise<RoutingCandidate[] | null> {
     if (signal?.aborted) return null
-    const originalModel = (reqBody.model as string) || 'auto'
-    const forcedModel = this._consumeOverride(reqBody.model)
+    const originalModel = typeof reqBody.model === 'string' && reqBody.model ? reqBody.model : 'auto'
+    const localHostedSearch = originalModel === 'auto-local' && task === 'responses' &&
+      (analysis ?? this.analyzer.analyze(reqBody, task, 'requirements')).needsHostedWebSearch
+    const forcedModel = localHostedSearch ? null : this._consumeOverride(reqBody.model)
 
     // Both caches can reuse scores after checking the current turn's requirements.
     const scope = analysis?.endpointType ?? task
@@ -446,6 +456,12 @@ export class RequestRouter {
     if (signal?.aborted) return null
     const finalAnalysis = analysis ?? this.analyzer.analyze(reqBody, task)
     let needsWarmup = false
+    if (finalAnalysis.native) {
+      finalAnalysis.clientThinking = clientThinking(reqBody, finalAnalysis.endpointType, true)
+    } else if (!analysis && task === 'chat' && reqBody.reasoning == null && reqBody.reasoning_effort == null) {
+      // Callers of the selector without HTTP endpoint information can pass a native thinking hint.
+      finalAnalysis.clientThinking = clientThinking(reqBody, task, true)
+    }
     if (task !== 'embeddings') finalAnalysis.native ??= false
     if (task !== 'embeddings' && finalAnalysis.clientThinking === undefined) {
       if (reqBody.model === 'auto-fast') finalAnalysis.effort = 'minimal'
@@ -535,116 +551,126 @@ export class RequestRouter {
     return result
   }
 
-  /**
-   * /v1/audio/* routing: selects the best model with the capability the task
-   * requires — `speech` for /v1/audio/speech, `audio` for transcription and
-   * translation. Virtual aliases (auto-fast) and unknown model names both route
-   * here and get rewritten to a concrete capable model by the caller.
-   */
+  /** Select only replicas of an explicit audio model, or rank models for a virtual alias. */
   async selectForAudio(
-    taskType: 'speech' | 'transcription' | 'translation',
+    taskType: AudioTaskType,
     reqBody: Record<string, unknown>,
     signal?: AbortSignal,
-    /** Pre-computed analysis from the caller — skips a second full analysis pass. */
     analysis?: AnalysisResult,
   ): Promise<RoutingCandidate[] | null> {
     if (signal?.aborted) return null
     await this._performOnRequestScan()
     if (signal?.aborted) return null
     const finalAnalysis = analysis ?? this.analyzer.analyze(reqBody, 'audio')
-    const requestedModel = this._resolveRequestModel(reqBody.model, finalAnalysis) || 'auto-fast'
+    const requestedModel = String(reqBody.model || 'auto-fast')
+    const virtual = VIRTUAL_MODELS.has(requestedModel)
+    const localOnly = requestedModel === 'auto-local'
     const capability = taskType === 'speech' ? 'speech' : 'audio'
-
     const nodes = this.discovery.getNodes()
-
-    // Exact existing model name → direct hit on the node hosting it.
-    for (const [nodeHost, node] of nodes) {
-      if (!isReachableOllama(node)) continue
-      const modelInfo = node.models.get(requestedModel)
-      if (!modelInfo) continue
-      if (disabledModelsStore.isDisabled(nodeHost, requestedModel)) continue
-      if (!this._modelHasCapability(modelInfo, capability, taskType)) continue
-      return [{ nodeHost, modelName: requestedModel, modelInfo, score: 0 }]
+    const known = new Set<string>()
+    for (const node of nodes.values()) {
+      if (node.provider === 'openai' || node.discoveryRejected) continue
+      for (const name of node.models.keys()) known.add(name)
+    }
+    const model = virtual ? undefined : resolveModelName(requestedModel, known)
+    if (model && !known.has(model)) {
+      throw Object.assign(new Error(`model "${requestedModel}" not found, try pulling it first`), {
+        statusCode: 404,
+        code: 'MODEL_NOT_FOUND',
+      }) as RouterError
+    }
+    if (model && ![...nodes.values()].some((node) => {
+      if (node.provider === 'openai' || node.discoveryRejected) return false
+      const info = node.models.get(model)
+      return info && this._modelHasCapability(info, capability)
+    })) {
+      const feature = capability === 'speech' ? 'speech' : 'audio input'
+      throw Object.assign(new Error(`"${requestedModel}" does not support ${feature}`), {
+        statusCode: 400,
+      }) as RouterError
     }
 
-    // Virtual alias (or unknown) → best capable model, honouring reachability,
-    // node load and the usual latency/TPS/warm scoring.
-    const candidates: RoutingCandidate[] = []
-    const pressure = cloudUsagePressure(cloudUsageStore.get())
-    const audioProfile = TaskProfile.from(finalAnalysis, requestedModel)
-    for (const [nodeHost, node] of nodes) {
-      if (!isReachableOllama(node)) continue
-      if (!this.load.canAcceptRequest(nodeHost)) continue
-      for (const [modelName, modelInfo] of node.models) {
-        if (disabledModelsStore.isDisabled(nodeHost, modelName)) continue
-        if (!this._modelHasCapability(modelInfo, capability, taskType)) continue
-        candidates.push(this._buildCandidate(nodeHost, node, modelName, modelInfo, finalAnalysis, audioProfile, pressure))
-      }
-    }
-
-    if (candidates.length === 0) {
-      // No live audio-capable node — mirror the chat path: wake offline nodes
-      // that host a capable model and poll for them to come back online.
-      if (!this.discovery.tryWakeNodesForAudio(capability)) return null
-      logger.info(
-        { taskType, capability },
-        'No live audio candidates — WoL triggered, waiting for node to wake',
+    const eligibleModels = (node: NodeInfo): [string, ModelInfo][] => {
+      if (node.discoveryRejected || (localOnly && !isLocalOllama(node))) return []
+      if (!this.load.canAcceptRequest(node.host)) return []
+      return [...node.models].filter(([name, info]) =>
+        (!model || name === model) && (!localOnly || this.isLocalAudioModel(node, name)) &&
+        !disabledModelsStore.isDisabled(node.host, name) && this._modelHasCapability(info, capability),
       )
-      const deadline = Date.now() + WOL_WAIT_TIMEOUT_MS
-      while (Date.now() < deadline && candidates.length === 0) {
-        if (signal?.aborted) return null
-        await new Promise<void>((r) => setTimeout(r, WOL_POLL_INTERVAL_MS))
-        if (signal?.aborted) return null
-        for (const [nodeHost, node] of this.discovery.getNodes()) {
-          if (!isReachableOllama(node)) continue
-          if (!this.load.canAcceptRequest(nodeHost)) continue
-          for (const [modelName, modelInfo] of node.models) {
-            if (disabledModelsStore.isDisabled(nodeHost, modelName)) continue
-            if (!this._modelHasCapability(modelInfo, capability, taskType)) continue
-            candidates.push(this._buildCandidate(nodeHost, node, modelName, modelInfo, finalAnalysis, audioProfile, pressure))
-          }
+    }
+    const collect = (): RoutingCandidate[] => {
+      const pressure = cloudUsagePressure(cloudUsageStore.get())
+      const audioProfile = TaskProfile.from(finalAnalysis, requestedModel)
+      const candidates: RoutingCandidate[] = []
+      for (const [nodeHost, node] of this.discovery.getNodes()) {
+        if (!isReachableOllama(node)) continue
+        for (const [modelName, modelInfo] of eligibleModels(node)) {
+          candidates.push(this._buildCandidate(nodeHost, node, modelName, modelInfo, finalAnalysis, audioProfile, pressure))
         }
       }
-      if (candidates.length === 0) {
-        logger.warn(
-          { taskType, capability },
-          'WoL wait timed out — no audio-capable node came online',
-        )
-        return null
-      }
-      logger.info(
-        { taskType, capability },
-        'Audio node came online after WoL — routing request',
-      )
+      return candidates
     }
+
+    let candidates = collect()
+    if (candidates.length === 0 && this.discovery.tryWakeNodesForAudio((node) => eligibleModels(node).length > 0)) {
+      logger.info({ taskType, capability }, 'Waiting for an eligible audio node to wake')
+      const deadline = Date.now() + WOL_WAIT_TIMEOUT_MS
+      while (!signal?.aborted && Date.now() < deadline && candidates.length === 0) {
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              clearTimeout(timer)
+              reject(signal?.reason)
+            }
+            const timer = setTimeout(() => {
+              signal?.removeEventListener('abort', onAbort)
+              resolve()
+            }, WOL_POLL_INTERVAL_MS)
+            signal?.addEventListener('abort', onAbort, { once: true })
+          })
+        } catch {
+          return null
+        }
+        if (signal?.aborted) return null
+        candidates = collect()
+      }
+    }
+    if (candidates.length === 0) {
+      if (!model || signal?.aborted) return null
+      throw Object.assign(new Error(`No node can serve audio model "${requestedModel}" right now`), {
+        statusCode: 503,
+        code: 'MODEL_UNAVAILABLE',
+      }) as RouterError
+    }
+
     candidates.sort((a, b) => b.score - a.score)
     annotateRanking(candidates)
-    logger.debug(
-      candidates.slice(0, 3).map((c) => ({
-        model: c.modelName,
-        node: c.nodeHost,
-        score: Math.round(c.score * 10) / 10,
-      })),
-      'Top audio routing candidates',
-    )
     return candidates
   }
 
-  /** True when the model can serve the given audio task (speech vs audio). */
-  private _modelHasCapability(
-    modelInfo: ModelInfo,
-    capability: string,
-    taskType: 'speech' | 'transcription' | 'translation',
-  ): boolean {
-    const caps = [...(modelInfo.profile.capabilities ?? [])]
-    if (caps.includes(capability)) return true
-    // Transcription/translation consume audio input, so speech-capable
-    // (LLM-asr style) models qualify for those tasks as well.
-    if (taskType !== 'speech' && caps.includes('speech')) return true
-    // The speech task needs a speech-generation model — an audio-input
-    // (multimodal) model like gemma4 cannot synthesize speech and is rejected
-    // upstream with a 400.
-    return false
+  isLocalAudioModel(node: NodeInfo | undefined, modelName: string): boolean {
+    return this.isLocalOllamaModel(node, modelName)
+  }
+
+  isAudioModelAvailable(nodeHost: string, modelName: string, taskType: AudioTaskType, localOnly: boolean): boolean {
+    const node = this.discovery.getNodes().get(nodeHost)
+    const model = node?.models.get(modelName)
+    const capability = taskType === 'speech' ? 'speech' : 'audio'
+    return !!(node && model && node.provider !== 'openai' &&
+      this.discovery.isModelAvailable(nodeHost, model) && this._modelHasCapability(model, capability) &&
+      (!localOnly || this.isLocalAudioModel(node, modelName)))
+  }
+
+  /** A local Ollama server can still forward a model to the cloud. */
+  private isLocalOllamaModel(node: NodeInfo | undefined, modelName: string): boolean {
+    const model = node?.models.get(modelName)
+    return !!(node && isLocalOllama(node) && node.host !== this.discovery.getCloudInfo().cloudUrl &&
+      model && !model.profile.isRemote && !/:(?:[^/:]*-)?cloud$/i.test(modelName.trim()))
+  }
+
+  private _modelHasCapability(modelInfo: ModelInfo, capability: 'speech' | 'audio'): boolean {
+    const { capabilities, supportsAudio } = modelInfo.profile
+    return capabilities.has(capability) || (capability === 'audio' && supportsAudio)
   }
 
   /**
@@ -673,10 +699,12 @@ export class RequestRouter {
     const models: ModelCatalogEntry[] = []
     for (const [id, entry] of aggregateModels(this.discovery.getNodes().values())) {
       const { modelInfo, node, capabilities, contextLength } = entry
+      const owner = node.provider === 'openai' ? 'openai-compatible'
+        : node.cloud ? 'ollama-cloud' : id.split('/').at(-2) || 'library'
       models.push({
         id, object: 'model',
         created: modelInfo.created ?? 0,
-        owned_by: modelInfo.owner ?? (node.cloud ? 'ollama-cloud' : 'ollama'),
+        owned_by: modelInfo.owner ?? owner,
         capabilities: capabilities.size ? [...capabilities] : null,
         context_length: contextLength || 0,
       })
@@ -722,7 +750,7 @@ export class RequestRouter {
       }
       if (needsVision && needsAudio) break
     }
-    const maxTokens = Number((reqBody.max_completion_tokens as number) ?? (reqBody.max_tokens as number)) || 0
+    const maxTokens = requestedOutputTokens(reqBody, scope)
     const maxTokensBucket = Math.floor(maxTokens / ROUTING_TOKEN_BUCKET) * ROUTING_TOKEN_BUCKET
     const sizeBucket = Math.floor(textLen / ROUTING_TOKEN_BUCKET) * ROUTING_TOKEN_BUCKET
     const messageCountBucket = Math.floor(messages.length / 10) * 10
@@ -764,7 +792,8 @@ export class RequestRouter {
     // Neither cache key captures exact input size, every content shape or
     // changes in requested reasoning. Check the same rules as a fresh selection.
     const current = analysis ?? this.analyzer.analyze(reqBody, scope, 'requirements')
-    if (!this.discovery.fitsNamedInput(candidate.modelInfo, current)) return false
+    const node = this.discovery.getNodes().get(candidate.nodeHost)
+    if (!node || !supportsRequest(node, current) || !this.discovery.fitsNamedInput(candidate.modelInfo, current)) return false
     try {
       return this.load.canAcceptRequest(candidate.nodeHost)
     } catch {
@@ -787,7 +816,7 @@ export class RequestRouter {
     if (!convId) return null
     const model = String(reqBody.model || 'auto')
     const { stream, maxTokensBucket, tools, messageCount, needsVision, needsAudio } =
-      cheapSignals(reqBody)
+      cheapSignals(reqBody, scope)
     return [
       'conv', scope, convId, model, stream, maxTokensBucket, tools, messageCount,
       needsVision, needsAudio,
@@ -851,6 +880,7 @@ export class RequestRouter {
     options: SelectionOptions = {},
     excludedHosts?: ReadonlySet<string>,
   ): RoutingCandidate[] | null {
+    const localHostedSearch = alias === 'auto-local' && analysis.needsHostedWebSearch
     const nodes = this.discovery.getNodes()
     let candidates: RoutingCandidate[] = []
     const pressure = cloudUsagePressure(cloudUsageStore.get())
@@ -864,14 +894,13 @@ export class RequestRouter {
 
       for (const [modelName, modelInfo] of node.models) {
         if (disabledModelsStore.isDisabled(nodeHost, modelName)) continue
-        const { profile: caps } = modelInfo
+        if (localHostedSearch && !this.isLocalOllamaModel(node, modelName)) continue
         if (!fitsVirtualInput(modelInfo, analysis, alias, decisionOnly)) continue
         // The upstream model rejects requests above its learned criteria cap.
         if (decisionOnly && maxCriteria > 0 && modelInfo.systemoneMaxCriteria > 0 &&
             maxCriteria > modelInfo.systemoneMaxCriteria) continue
         const plan = this.planFor(node, modelInfo, analysis)
-        if (this.tuning.adaptiveContext && caps.contextLength > 0 && plan &&
-            Math.max(analysis.explicitContext ?? 0, plan.input + analysis.maxOutputTokens) > caps.contextLength) continue
+        if (this.tuning.adaptiveContext && plan && !fitsAdaptiveContext(modelInfo, analysis, plan)) continue
         candidates.push({
           ...this._buildCandidate(nodeHost, node, modelName, modelInfo, analysis, profile, pressure, plan),
           selectionAlias: alias,
@@ -943,12 +972,13 @@ export class RequestRouter {
       let modelExists = false
       let decisionCapable = false
       for (const node of nodes.values()) {
+        if (analysis.needsEmbeddings && (node.discoveryRejected || !supportsRequest(node, analysis))) continue
         const modelInfo = node.models.get(model)
         if (!modelInfo) continue
         modelExists = true
         if (modelInfo.profile.supportsDecision) decisionCapable = true
       }
-      if (!modelExists && !this.discovery.isKnownOpenAIModel(model)) {
+      if (!modelExists && (analysis.needsEmbeddings || !this.discovery.isKnownOpenAIModel(model))) {
         const err = Object.assign(new Error(`Model not found: ${model}`), {
           statusCode: 404,
           code: 'MODEL_NOT_FOUND',

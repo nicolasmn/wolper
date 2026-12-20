@@ -42,20 +42,26 @@ Point Ollama clients at the router's root URL and OpenAI clients at `/v1`. WoLpe
 | Task | Ollama client | OpenAI client | How WoLper handles it |
 | --- | --- | --- | --- |
 | List models | `GET /api/tags` | `GET /v1/models` | Both return the combined catalog, including virtual aliases and known models on sleeping hosts. |
-| Chat | `POST /api/chat` | `POST /v1/chat/completions` | **Either node type.** WoLper translates Ollama messages and replies for `OPENAI_NODES`. |
-| Generate text | `POST /api/generate` | `POST /v1/completions` is unsupported | **Either node type** for ordinary prompts. WoLper converts `system` and `prompt` to chat messages for `OPENAI_NODES`. |
-| Embeddings | `POST /api/embed` or `POST /api/embeddings` | `POST /v1/embeddings` | **Ollama only** for all three paths. |
-| Responses | — | `POST /v1/responses` | **Ollama only.** Use stateless requests. WoLper rejects `previous_response_id` with HTTP 400. |
-| Audio | — | `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` | **Ollama only.** Send JSON for speech and multipart uploads for transcription and translation. |
-| Model details | `POST /api/show` | `GET /v1/models/{model}` is unsupported | WoLper builds a summary from the combined catalog. |
+| Chat | `POST /api/chat` | `POST /v1/chat/completions` | Either node type. WoLper translates Ollama messages and replies for `OPENAI_NODES`. Advertise only supported features such as `vision`, `tools`, `thinking`, `audio` and `audio-output`. |
+| Generate text | `POST /api/generate` | `POST /v1/completions` | `/api/generate` can use either node type for ordinary prompts and translates `system` and `prompt` to chat messages for `OPENAI_NODES`. `/v1/completions` requires an Ollama node. |
+| Embeddings | `POST /api/embed` or `POST /api/embeddings` | `POST /v1/embeddings` | Ollama only. WoLper selects an embedding model, checks node capacity and can wake an eligible local node. |
+| Responses | — | `POST /v1/responses`, `POST /v1/responses/compact` | Ollama only. Use stateless requests. WoLper rejects `previous_response_id` and `conversation` with HTTP 400. Compaction requires a local Ollama server that supports it. |
+| Audio | — | `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` | Ollama only. Send JSON for speech and multipart uploads up to 512 MiB for transcription and translation. WoLper selects models advertising `speech` for synthesis and `audio` for input. |
+| Model details | `POST /api/show` | `GET /v1/models/{model}` | `GET /v1/models/{model}` returns the matching public catalog entry, including namespace and tagless model resolution. `/api/show` returns verbose details from a reachable Ollama node when available, otherwise a summary from the combined catalog. |
 | Running models | `GET /api/ps` | — | WoLper combines live Ollama results with models marked `loaded: true` by reachable OpenAI-compatible servers. |
 | Server version | `GET /api/version` | — | Returns the first successful Ollama version or `0.0.0` if unavailable. |
-| Manage models | `POST /api/pull`, `POST /api/push`, `POST /api/create`, `POST /api/copy`, `DELETE /api/delete` | — | WoLper forwards each request to the first reachable Ollama node. |
+| Manage models | `POST /api/pull`, `POST /api/push`, `POST /api/create`, `POST /api/copy`, `DELETE /api/delete` | — | WoLper forwards each request to the first reachable Ollama node. Successful local pull, create, copy and delete operations refresh that node's catalog before the response completes. |
 | Blobs | `HEAD /api/blobs/:digest` or `POST /api/blobs/:digest` | — | Uses the first reachable Ollama node. |
 
-Two other `/v1` routes require Ollama. [Anthropic Messages](https://docs.ollama.com/api/anthropic-compatibility) uses `POST /v1/messages` and requires `max_tokens`. [System One](https://docs.ollama.com/api/systemone) uses `POST /v1/systemone` for typed decisions with a decision model.
+Other `/v1` routes that require Ollama include [Anthropic Messages](https://docs.ollama.com/api/anthropic-compatibility), which uses `POST /v1/messages` and requires `max_tokens`, and [System One](https://docs.ollama.com/api/systemone), which uses `POST /v1/systemone` for typed decisions with a decision model.
 
-**Streaming** follows the client API. [Ollama chat](https://docs.ollama.com/api/chat) and [generation](https://docs.ollama.com/api/generate) stream newline-delimited JSON by default. Chat Completions and Responses use server-sent events with `"stream":true`. Set `"stream":false` for one JSON response.
+**Streaming** follows the client API. [Ollama chat](https://docs.ollama.com/api/chat) and [generation](https://docs.ollama.com/api/generate) stream newline-delimited JSON by default. Chat Completions, Text Completions and Responses use server-sent events with `"stream":true`. Responses compaction returns one JSON response.
+
+For transcription and translation, set the multipart field `stream=true` to receive incremental server-sent events. Use `auto-local` to keep audio requests on local models.
+
+For **Responses**, send `{"type":"web_search"}` in `tools` to request Ollama's built-in search. WoLper passes the tool to the selected Ollama endpoint, which handles search authorization. A supported local server can use search after `ollama signin`. Named models and routing aliases work with the usual eligibility checks. `auto-local` keeps model inference local, and the search tool can still send queries to Ollama's hosted service. A client-defined function named `web_search` follows the usual function-tool requirements. [Ollama web search through a local server](https://docs.ollama.com/integrations/codex#web-search-through-local-ollama)
+
+Both Responses routes accept plain JSON. For `Content-Encoding: zstd`, use [Node.js 22.15 or later in the 22.x series](https://nodejs.org/download/release/v22.15.0/docs/api/zlib.html#zlibcreatezstddecompressoptions) or Node.js 24. Earlier Node.js 22 releases return HTTP 415 for compressed requests. Decoded zstd bodies are limited to 20 MiB.
 
 **Only Ollama nodes** handle raw prompts, custom templates, infill (`suffix`), prior `context` tokens, render-only requests and empty requests to load or unload a model. See the [registered routes](src/app.ts), [pass-through tests](tests/pass-through-routes.test.ts) and [translation tests](tests/openai-nodes.test.ts).
 
@@ -77,7 +83,7 @@ OPENAI_NODES='[{"url":"https://studio.example.com/v1","apiKeyEnv":"STUDIO_API_KE
 - `apiKeyEnv` names the variable holding this server's bearer key. The router uses it for discovery and inference. Keep the router and its admin routes behind access controls. Anyone who can reach inference can use the configured credentials indirectly. Use a protected connection to Studio and review [Studio's LAN settings](https://unsloth.ai/docs/basics/lan). Disable server-side tools unless needed.
 - `models` is an allowlist mapping public names to upstream IDs. Omit it to use the IDs directly. A shared public name enables load balancing and failover. Use distinct names to pin models to different machines. The router treats these nodes as local for `auto-local`.
 - An exact chat alias such as `studio` takes precedence over `studio:latest` even while the alias is unloaded. Request `studio:latest` explicitly to select that Ollama tag. Ollama-only requests such as raw generation resolve tags independently.
-- To declare capabilities, use a mapping like `"studio":{"id":"org/model","capabilities":["vision","tools","thinking"],"contextLength":8192}`. List only capabilities the model and server support. An explicit list applies to named requests too. Use `"capabilities":[]` for text-only chat. With no capability metadata, automatic selection assumes basic chat and named requests can still use unadvertised features when no matching replica is known.
+- To declare capabilities, use a mapping like `"studio":{"id":"org/model","capabilities":["vision","tools","thinking","audio","audio-output"],"contextLength":8192}`. List only capabilities the model and server support. An explicit list applies to named requests too. `audio` marks input audio and `audio-output` marks generated audio on chat requests. Use `"capabilities":[]` for text-only chat. With no capability metadata, automatic selection assumes basic chat and named requests can still use unadvertised features when no matching replica is known.
 - The router skips non-chat tasks and [models explicitly marked unloaded by Studio](https://github.com/unslothai/unsloth/blob/245ef037383a654fec32e23b317e027d591595a0/studio/backend/routes/inference.py#L41819-L41866). Load the desired model in Studio first.
 
 The examples below run on the router. From another machine, replace `localhost:8000` with the router's address. Check that `studio` appears in both model lists before sending a prompt.

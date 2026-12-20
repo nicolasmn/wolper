@@ -3,6 +3,18 @@ import type { ModelProfile } from './models.js'
 export type Effort = 'minimal' | 'low' | 'medium' | 'high'
 type Body = Record<string, unknown>
 
+export function clientThinking(body: Body, endpointType: string, native = false): string | boolean | undefined {
+  const nested = (body.reasoning as Body | undefined)?.effort
+  let value: unknown
+  if (native || endpointType === 'generate') value = body.think
+  else if (endpointType === 'chat') value = body.reasoning == null ? body.reasoning_effort : nested
+  else if (endpointType === 'responses') value = body.think ?? nested
+  else if (endpointType === 'messages') {
+    value = (body.output_config as Body | undefined)?.effort ?? (body.thinking as Body | undefined)?.type
+  }
+  if (typeof value === 'boolean' || (typeof value === 'string' && value)) return value
+}
+
 export function requestsThinking(value?: string | boolean): value is string | true {
   return !!value && value !== 'disabled' && value !== 'none' && value !== 'off'
 }

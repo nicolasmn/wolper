@@ -769,6 +769,11 @@ function decodeStreamingChunk(
     return { contentPart, thinkingPart, toolCalls }
   }
 
+  if (payload.object === 'text_completion') {
+    const text = (payload.choices as { text?: unknown }[] | undefined)?.[0]?.text
+    if (typeof text === 'string' && text) return { contentPart: text, thinkingPart: '', toolCalls: [] }
+  }
+
   // ── Ollama-native /api/generate: { response: string, done: bool } ──────────
   if (typeof payload.response === 'string') {
     const contentPart = payload.response

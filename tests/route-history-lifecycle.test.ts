@@ -507,7 +507,7 @@ describe('audio routes — history, capture, and auto-fast routing', () => {
 
     discovery = makeDiscovery({
       [upstreamBase]: {
-        [SPEECH_MODEL]: { capabilities: new Set(['speech']), parameters: 2, contextLength: 8192 },
+        [SPEECH_MODEL]: { capabilities: new Set(['speech', 'audio']), parameters: 2, contextLength: 8192 },
       },
     })
     const lm = new LoadManager({ maxConcurrentPerNode: 3 })
@@ -591,7 +591,9 @@ describe('audio routes — history, capture, and auto-fast routing', () => {
     try {
       const res = await postJson(base, '/v1/audio/speech', { model: 'auto-fast', input: 'hi' })
       expect(res.status).toBe(503)
-      expect(await res.json()).toEqual({ error: 'no audio-capable model available' })
+      expect(await res.json()).toEqual({
+        error: { message: 'no audio-capable model available', type: 'api_error', param: 'model', code: 'model_unavailable' },
+      })
       const entry = emptyHistory.getRecentRequests()[0]
       expect(entry!.status).toBe('failed')
       expect(entry!.responseStatus).toBe(503)

@@ -5,7 +5,7 @@ import {
 } from './models.js'
 import { resolveNodeMemoryBytes, type NodeMemoryEntry, type OpenAINodeConfig } from './config.js'
 import type { RouterSettings } from './router-settings.js'
-import { DEFAULT_KEEP_ALIVE_MS, estimateFootprint, fitsVirtualInput, namedInputFit } from './routing-score.js'
+import { DEFAULT_KEEP_ALIVE_MS, estimateFootprint, fitsAdaptiveContext, fitsVirtualInput, namedInputFit } from './routing-score.js'
 import { ema, observeWorkload, type InferencePlan, type PromptUsage } from './inference-plan.js'
 import { createLogger } from './logger.js'
 import { MetricsStore, type PersistedModelMetrics } from './metrics-store.js'
@@ -22,6 +22,12 @@ const PROBE_BODY_TIMEOUT = 15_000
 const MODEL_SHOW_BODY_TIMEOUT = 20_000
 /** Best-effort HTTP keep-alive while a woken service is busy. */
 const KEEP_ALIVE_INTERVAL_MS = 25_000
+
+interface RequestWakeOptions {
+  decisionOnly?: boolean
+  excludedHosts?: ReadonlySet<string>
+  adaptiveContext?: boolean
+}
 
 export interface ScanStatus {
   inProgress: boolean
@@ -87,6 +93,10 @@ export class DiscoveryManager {
   private _keepAliveTimers: Map<string, NodeJS.Timeout>
   /** Consecutive probe failure counts — resets on success. */
   private _probeFailures: Map<string, number>
+  readonly #nodeProbes = new Map<string, Promise<void>>()
+  readonly #ollamaCatalogRevisions = new WeakMap<NodeInfo, number>()
+  /** null marks a profile that still needs a successful /api/show. */
+  readonly #ollamaProfileVersions = new WeakMap<ModelInfo, string | null>()
 
   constructor(config: DiscoveryConfig = {}) {
     this.inventory = new Map()
@@ -534,10 +544,38 @@ export class DiscoveryManager {
     if (!options.skipPersist) this.persistMetrics()
   }
 
-  private async _probeNode(host: string): Promise<void> {
+  /** Refresh the local Ollama node that accepted a model mutation. */
+  async refreshModelCatalog(host: string): Promise<void> {
+    const node = this.inventory.get(host)
+    if (!node || !isLocalOllama(node)) return
+
+    // Supersede probes that started before the mutation. Ollama can resolve
+    // aliases and shorten catalog names, so revalidate this node's profiles.
+    this.#ollamaCatalogRevisions.set(node, (this.#ollamaCatalogRevisions.get(node) ?? 0) + 1)
+    for (const model of node.models.values()) {
+      node.models.set(model.name, this._unverifiedOllamaModel(model.name, model))
+    }
+    await this.#nodeProbes.get(host)
+    if (this.inventory.get(host) !== node || !node.reachable || node.discoveryRejected) return
+    await this._probeNode(host)
+    this.inventoryUpdateHandler?.(this.inventory)
+    this.persistMetrics()
+  }
+
+  private _probeNode(host: string): Promise<void> {
+    const pending = this.#nodeProbes.get(host)
+    if (pending) return pending
+    const probe = this._probeNodeOnce(host).finally(() => this.#nodeProbes.delete(host))
+    this.#nodeProbes.set(host, probe)
+    return probe
+  }
+
+  private async _probeNodeOnce(host: string): Promise<void> {
     const node = this.inventory.get(host)
     if (!node) return
     const openai = node.provider === 'openai'
+    const revision = this.#ollamaCatalogRevisions.get(node)
+    const catalogChanged = () => this.#ollamaCatalogRevisions.get(node) !== revision
     let answered = false
     try {
       const { request } = await import('undici')
@@ -549,6 +587,10 @@ export class DiscoveryManager {
         bodyTimeout: PROBE_BODY_TIMEOUT,
       })
       answered = true
+      if (catalogChanged()) {
+        await tagsResp.body.dump()
+        return
+      }
       if (isRouterResponse(tagsResp.headers)) {
         node.discoveryRejected = 'router'
         this._stopWakeProbe(host)
@@ -564,6 +606,7 @@ export class DiscoveryManager {
         throw new Error(`Invalid node response (HTTP ${tagsResp.statusCode})`)
       }
       const tagsData = await tagsResp.body.json()
+      if (catalogChanged()) return
       if (openai) {
         updateOpenAICatalog(node, tagsData, this.#openaiNodes.get(host)!)
       } else if (node.discoveryRejected === 'router') {
@@ -580,6 +623,9 @@ export class DiscoveryManager {
       node.lastSeen = Date.now()
       node.failures = 0
 
+      if (!openai) await this._updateOllamaCatalog(node, tagsData, request)
+      if (catalogChanged()) return
+
       // Learn MAC via ARP while the node is known to be up
       try {
         const ip = extractIp(host)
@@ -592,59 +638,9 @@ export class DiscoveryManager {
         // ARP lookup failure is non-fatal
       }
 
-      if (openai) return
-      const apiModels = (tagsData as { models?: Array<Record<string, unknown>> }).models ?? []
-      const seenNames = new Set<string>()
-      const newModelNames: string[] = []
-      for (const raw of apiModels) {
-        const name = raw.name as string
-        seenNames.add(name)
-        if (!node.models.has(name)) {
-          const details = (raw.details ?? {}) as Record<string, unknown>
-          node.models.set(name, new ModelInfo(
-            name,
-            (details.family as string) ?? '',
-            (raw.size as number) ?? 0,
-            new ModelProfile(),
-          ))
-          newModelNames.push(name)
-        }
-        const model = node.models.get(name)!
-        model.lastSeen = Date.now()
-        // Ollama uses the modification time for its OpenAI model catalog.
-        const modified = typeof raw.modified_at === 'string' ? Date.parse(raw.modified_at) : NaN
-        model.created = modified >= 0 ? Math.floor(modified / 1000) : undefined
-      }
-      if (newModelNames.length > 0) {
-        await Promise.allSettled(newModelNames.map(async (name) => {
-          try {
-            const showResp = await request(`${host}/api/show`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name }),
-              headersTimeout: PROBE_HEADERS_TIMEOUT,
-              bodyTimeout: MODEL_SHOW_BODY_TIMEOUT,
-            })
-            if (showResp.statusCode === 200) {
-              const showData = await showResp.body.json()
-              const profile = this.buildModelProfile(showData)
-              const model = node.models.get(name)
-              if (model) {
-                model.profile = profile
-                model.capabilitiesDeclared = Array.isArray((showData as { capabilities?: unknown } | null)?.capabilities)
-                if (!model.family && profile.architecture) model.family = profile.architecture
-              }
-            } else {
-              await showResp.body.dump()
-            }
-          } catch { /* keep default profile */ }
-        }))
-      }
-      for (const name of node.models.keys()) {
-        if (!seenNames.has(name)) node.models.delete(name)
-      }
-      await this.refreshLoadedModels(host)
+      if (!openai && !catalogChanged()) await this.refreshLoadedModels(host)
     } catch (err) {
+      if (catalogChanged()) return
       if (node.discoveryRejected !== 'router') {
         node.discoveryRejected = openai && answered ? 'service' : null
       }
@@ -653,6 +649,79 @@ export class DiscoveryManager {
         err instanceof Error ? err.message : 'Unknown probe failure'
       this._recordProbeFailure(host, message)
     }
+  }
+
+  private _unverifiedOllamaModel(name: string, previous?: ModelInfo): ModelInfo {
+    // Existing audio candidates recheck locality at dispatch, even if they
+    // were selected before the catalog changed. Unknown locality is unsafe.
+    const profile = new ModelProfile({ isRemote: true })
+    const model = Object.assign(new ModelInfo(name, '', 0, profile), previous, {
+      family: '', profile, capabilitiesDeclared: undefined,
+    })
+    this.#ollamaProfileVersions.set(model, null)
+    return model
+  }
+
+  private async _updateOllamaCatalog(
+    node: NodeInfo, tagsData: unknown, request: typeof import('undici').request,
+  ): Promise<void> {
+    const apiModels = (tagsData as { models?: Array<Record<string, unknown>> }).models ?? []
+    const seenNames = new Set<string>()
+    const pending: Array<{ model: ModelInfo; version: string; remote: boolean }> = []
+    for (const raw of apiModels) {
+      const name = raw.name as string
+      if (seenNames.has(name)) continue
+      seenNames.add(name)
+      const modifiedAt = typeof raw.modified_at === 'string' ? raw.modified_at : ''
+      const digest = typeof raw.digest === 'string' ? raw.digest : ''
+      const remote = !!(raw.remote_host || raw.remote_model)
+      const version = JSON.stringify([digest || modifiedAt, remote])
+      let model = node.models.get(name)
+      const verifiedVersion = model && this.#ollamaProfileVersions.get(model)
+      if (!model || (verifiedVersion !== null && verifiedVersion !== version)) {
+        model = this._unverifiedOllamaModel(name, model)
+        node.models.set(name, model)
+      }
+      if (verifiedVersion !== version) pending.push({ model, version, remote })
+      const details = raw.details as { family?: unknown } | undefined
+      if (typeof details?.family === 'string' && details.family) model.family = details.family
+      if (typeof raw.size === 'number') model.size = raw.size
+      model.lastSeen = Date.now()
+      // Ollama uses the modification time for its OpenAI model catalog.
+      const modified = Date.parse(modifiedAt)
+      model.created = modified >= 0 ? Math.floor(modified / 1000) : undefined
+    }
+    for (const name of node.models.keys()) {
+      if (!seenNames.has(name)) node.models.delete(name)
+    }
+
+    await Promise.allSettled(pending.map(async ({ model, version, remote }) => {
+      try {
+        const showResp = await request(`${node.host}/api/show`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: model.name }),
+          headersTimeout: PROBE_HEADERS_TIMEOUT,
+          bodyTimeout: MODEL_SHOW_BODY_TIMEOUT,
+        })
+        if (showResp.statusCode !== 200 || isRouterResponse(showResp.headers)) {
+          await showResp.body.dump()
+          return
+        }
+        const data = await showResp.body.json()
+        if (node.models.get(model.name) !== model || !data || typeof data !== 'object' ||
+            Array.isArray(data) || 'error' in data) return
+        const profile = this.buildModelProfile(data)
+        if (remote) profile.isRemote = true
+        const verified = Object.assign(new ModelInfo(model.name, model.family, model.size, profile), model, {
+          profile,
+          family: model.family || profile.architecture,
+          capabilitiesDeclared: 'capabilities' in data && Array.isArray(data.capabilities),
+        })
+        this.#ollamaProfileVersions.set(verified, version)
+        node.models.set(model.name, verified)
+      } catch { /* retry verification on the next probe */ }
+    }))
   }
 
   /**
@@ -759,11 +828,11 @@ export class DiscoveryManager {
     return false
   }
 
-  isChatWakePending(model: string, analysis: AnalysisResult): boolean {
+  isChatWakePending(model: string, analysis: AnalysisResult, adaptiveContext = false): boolean {
     if (this.isOpenAIWakePending(model)) return true
     for (const host of this._wakeProbes.keys()) {
       const node = this.inventory.get(host)
-      if (node && isLocalOllama(node) && this._offlineNodeCouldServe(node, model, analysis)) return true
+      if (node && isLocalOllama(node) && this._offlineNodeCouldServe(node, model, analysis, { adaptiveContext })) return true
     }
     return false
   }
@@ -803,10 +872,7 @@ export class DiscoveryManager {
   }
 
   /** Start or join an existing wake for eligible offline nodes. */
-  tryWakeNodesForRequest(model: string, analysis: AnalysisResult, options: {
-    decisionOnly?: boolean
-    excludedHosts?: ReadonlySet<string>
-  } = {}): boolean {
+  tryWakeNodesForRequest(model: string, analysis: AnalysisResult, options: RequestWakeOptions = {}): boolean {
     let triggered = false
     for (const [host, node] of this.inventory) {
       if (options.excludedHosts?.has(host)) continue
@@ -814,7 +880,7 @@ export class DiscoveryManager {
       if (!mac || !supportsRequest(node, analysis)) continue
       const wake = this.#openaiWakes.get(host)
       if (node.reachable && !wake) continue
-      if (!this._offlineNodeCouldServe(node, model, analysis, options.decisionOnly, wake?.models, options.excludedHosts)) continue
+      if (!this._offlineNodeCouldServe(node, model, analysis, options, wake?.models)) continue
       if (node.provider === 'openai') {
         const pending = wake?.pending ?? new Map<string, Set<AnalysisResult>>()
         const requests = pending.get(model) ?? new Set<AnalysisResult>()
@@ -828,28 +894,14 @@ export class DiscoveryManager {
     return triggered
   }
 
-  /**
-   * Check whether any offline node hosts a model with the given audio
-   * capability, and trigger WoL for matching nodes with a known MAC. Mirrors
-   * tryWakeNodesForRequest for /v1/audio/* routing. Returns true if at least
-   * one WoL packet was sent.
-   */
-  tryWakeNodesForAudio(capability: 'audio' | 'speech'): boolean {
+  /** Wake offline local Ollama nodes that satisfy the audio route's model and load filters. */
+  tryWakeNodesForAudio(isEligible: (node: NodeInfo) => boolean): boolean {
     let triggered = false
     for (const [host, node] of this.inventory) {
-      if (node.reachable || node.discoveryRejected) continue
-      if (!isLocalOllama(node)) continue
-      if (this._isLocalhost(host)) continue
-      if (!node.mac) continue
-      const hasCapable = [...node.models.values()].some((m) => {
-        const caps = m.profile.capabilities ?? new Set<string>()
-        // Speech-capable models also serve audio-input tasks (transcription,
-        // translation) — mirror _modelHasCapability in request-router.ts.
-        if (capability === 'audio') return caps.has('audio') || caps.has('speech')
-        return caps.has('speech')
-      })
-      if (!hasCapable) continue
-      this._triggerWol(host, node.mac)
+      if (node.reachable || !isLocalOllama(node)) continue
+      const mac = this._requestWakeMac(node)
+      if (!mac || !isEligible(node)) continue
+      this._triggerWol(host, mac)
       triggered = true
     }
     return triggered
@@ -859,9 +911,8 @@ export class DiscoveryManager {
     node: NodeInfo,
     model: string,
     analysis: AnalysisResult,
-    decisionOnly = false,
+    { decisionOnly = false, excludedHosts, adaptiveContext }: RequestWakeOptions = {},
     models: ReadonlyMap<string, ModelInfo> = node.models,
-    excludedHosts?: ReadonlySet<string>,
   ): boolean {
     if (models.size === 0) return false
     if (!VIRTUAL_MODELS.has(model)) {
@@ -873,7 +924,8 @@ export class DiscoveryManager {
 
     for (const modelInfo of models.values()) {
       if (disabledModelsStore.isDisabled(node.host, modelInfo.name)) continue
-      if (fitsVirtualInput(modelInfo, analysis, model, decisionOnly)) return true
+      if (fitsVirtualInput(modelInfo, analysis, model, decisionOnly) &&
+          (!adaptiveContext || fitsAdaptiveContext(modelInfo, analysis))) return true
     }
     return false
   }

@@ -1,6 +1,8 @@
 // config.ts
 import 'dotenv/config'
 
+export const OPENAI_CHAT_CAPABILITIES = ['tools', 'vision', 'thinking', 'audio', 'audio-output'] as const
+
 export type OpenAINodeConfig = string | {
   url: string
   apiKeyEnv?: string
@@ -8,7 +10,7 @@ export type OpenAINodeConfig = string | {
   /** Public model name -> exact upstream ID. Omit to use discovered chat IDs. */
   models?: Record<string, string | {
     id: string
-    capabilities?: Array<'tools' | 'vision' | 'thinking'>
+    capabilities?: Array<(typeof OPENAI_CHAT_CAPABILITIES)[number]>
     contextLength?: number
   }>
 }

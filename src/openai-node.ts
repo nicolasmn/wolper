@@ -1,5 +1,5 @@
-import { ModelInfo, ModelProfile, VIRTUAL_MODELS, type LoadedModel, type NodeInfo } from './models.js'
-import type { OpenAINodeConfig } from './config.js'
+import { isLocalOllama, ModelInfo, ModelProfile, VIRTUAL_MODELS, type LoadedModel, type NodeInfo } from './models.js'
+import { OPENAI_CHAT_CAPABILITIES, type OpenAINodeConfig } from './config.js'
 import type { AnalysisResult } from './request-analyzer.js'
 
 export const OPENAI_WAKE_TIMEOUT_MS = 90_000
@@ -11,6 +11,8 @@ export function supportsOpenAIChat(analysis: AnalysisResult): boolean {
 }
 
 export function supportsRequest(node: NodeInfo, analysis: AnalysisResult): boolean {
+  // The standalone compaction handler belongs to the Ollama server.
+  if (analysis.endpointType === 'responses-compact') return isLocalOllama(node)
   return node.provider !== 'openai' || supportsOpenAIChat(analysis)
 }
 
@@ -20,7 +22,6 @@ interface ModelOverride {
   contextLength?: number
 }
 
-const chatCapabilities = ['tools', 'vision', 'thinking']
 const positiveInt = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0
 const validName = (s: unknown): s is string => typeof s === 'string' && !!s.trim() && s === s.trim()
 
@@ -67,7 +68,7 @@ export function resolveOpenAINode(entry: OpenAINodeConfig) {
           Object.keys(model).some(key => !['id', 'capabilities', 'contextLength'].includes(key)) ||
           (model.contextLength !== undefined && !positiveInt(model.contextLength)) ||
           (model.capabilities !== undefined && (!Array.isArray(model.capabilities) ||
-            model.capabilities.some(cap => !chatCapabilities.includes(cap))))) {
+            model.capabilities.some(cap => !OPENAI_CHAT_CAPABILITIES.includes(cap))))) {
         throw new Error('Invalid or duplicate OPENAI_NODES model mapping for ' + host)
       }
       models.set(model.id, { name, capabilities: model.capabilities, contextLength: model.contextLength })
@@ -88,10 +89,10 @@ function isChatModel(entry: Record<string, unknown>): boolean {
 }
 
 function chatProfile(capabilities: string[], contextLength: number): ModelProfile {
-  const caps = new Set(['completion', ...chatCapabilities.filter(cap => capabilities.includes(cap))])
+  const caps = new Set(['completion', ...OPENAI_CHAT_CAPABILITIES.filter(cap => capabilities.includes(cap))])
   return new ModelProfile({
     capabilities: caps, contextLength, supportsTools: caps.has('tools'),
-    supportsVision: caps.has('vision'), supportsThinking: caps.has('thinking'),
+    supportsVision: caps.has('vision'), supportsThinking: caps.has('thinking'), supportsAudio: caps.has('audio'),
   })
 }
 
@@ -142,7 +143,7 @@ export function updateOpenAICatalog(
     const previous = node.models.get(name)
     const unchanged = previous?.upstreamId === id && previous.profile.contextLength === contextLength &&
       previous.capabilitiesDeclared === (caps !== undefined) &&
-      chatCapabilities.every(cap => previous.profile.capabilities.has(cap) === profile.capabilities.has(cap))
+      OPENAI_CHAT_CAPABILITIES.every(cap => previous.profile.capabilities.has(cap) === profile.capabilities.has(cap))
     const model = unchanged ? previous : Object.assign(new ModelInfo(name, '', 0, profile), previous, { profile })
     model.upstreamId = id
     model.capabilitiesDeclared = caps !== undefined

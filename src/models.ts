@@ -74,6 +74,7 @@ export class ModelProfile {
   get capabilityList(): string[] {
     const caps = [...this.capabilities]
     if (this.supportsVision && !caps.includes('vision')) caps.push('vision')
+    if (this.supportsAudio && !caps.includes('audio')) caps.push('audio')
     if (this.supportsTools && !caps.includes('tools')) caps.push('tools')
     if (this.supportsThinking && !caps.includes('thinking')) caps.push('thinking')
     if (this.isEmbedding && !caps.includes('embedding')) caps.push('embedding')
@@ -204,7 +205,7 @@ export function isReachableOllama(node: NodeInfo): boolean {
 
 export function resolveModelName(requested: string, knownNames: Iterable<string>): string {
   const known = new Set(knownNames)
-  if (known.has(requested) || requested.includes(':')) return requested
+  if (known.has(requested) || requested.lastIndexOf(':') > requested.lastIndexOf('/')) return requested
   if (known.has(`${requested}:latest`)) return `${requested}:latest`
   for (const name of known) if (name.startsWith(`${requested}:`)) return name
   return requested
