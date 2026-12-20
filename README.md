@@ -33,9 +33,31 @@ curl http://localhost:8000/v1/chat/completions \
   -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-List models with `GET /v1/models` or `GET /api/tags`. Choose a listed model by name, or use `auto`, `auto-fast`, `auto-think`, or `auto-local`. Use `auto-local` to exclude cloud hosts when cloud routing is configured. Unknown names return 404 by default. Send typed decision requests to `POST /v1/systemone`.
+Choose a model by name from either [model list](#endpoint-compatibility), or use `auto`, `auto-fast`, `auto-think`, or `auto-local`. Use `auto-local` to exclude cloud hosts when cloud routing is configured. Unknown chat model names return 404 by default.
 
-The router can try another eligible host if a connection fails or a server reports it is busy before streaming starts. Once a stream begins it stays on that host. The router also accepts stateless Responses requests and audio requests on Ollama nodes. See the [registered routes](src/app.ts) and [HTTP examples in the test suite](tests/pass-through-routes.test.ts).
+## Endpoint compatibility
+
+Point Ollama clients at the router's root URL and OpenAI clients at `/v1`. WoLper forwards inference requests to the same path on Ollama nodes. For [Unsloth Studio and other `OPENAI_NODES`](#unsloth-studio-and-other-openai-compatible-nodes), WoLper uses only `GET /v1/models` for discovery and `POST /v1/chat/completions` for inference. The selected server and model must support the requested features.
+
+| Task | Ollama client | OpenAI client | How WoLper handles it |
+| --- | --- | --- | --- |
+| List models | `GET /api/tags` | `GET /v1/models` | Both return the combined catalog, including virtual aliases and known models on sleeping hosts. |
+| Chat | `POST /api/chat` | `POST /v1/chat/completions` | **Either node type.** WoLper translates Ollama messages and replies for `OPENAI_NODES`. |
+| Generate text | `POST /api/generate` | `POST /v1/completions` is unsupported | **Either node type** for ordinary prompts. WoLper converts `system` and `prompt` to chat messages for `OPENAI_NODES`. |
+| Embeddings | `POST /api/embed` or `POST /api/embeddings` | `POST /v1/embeddings` | **Ollama only** for all three paths. |
+| Responses | — | `POST /v1/responses` | **Ollama only.** Use stateless requests. WoLper rejects `previous_response_id` with HTTP 400. |
+| Audio | — | `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` | **Ollama only.** Send JSON for speech and multipart uploads for transcription and translation. |
+| Model details | `POST /api/show` | `GET /v1/models/{model}` is unsupported | WoLper builds a summary from the combined catalog. |
+| Running models | `GET /api/ps` | — | WoLper combines live Ollama results with models marked `loaded: true` by reachable OpenAI-compatible servers. |
+| Server version | `GET /api/version` | — | Returns the first successful Ollama version or `0.0.0` if unavailable. |
+| Manage models | `POST /api/pull`, `POST /api/push`, `POST /api/create`, `POST /api/copy`, `DELETE /api/delete` | — | WoLper forwards each request to the first reachable Ollama node. |
+| Blobs | `HEAD /api/blobs/:digest` or `POST /api/blobs/:digest` | — | Uses the first reachable Ollama node. |
+
+Two other `/v1` routes require Ollama. [Anthropic Messages](https://docs.ollama.com/api/anthropic-compatibility) uses `POST /v1/messages` and requires `max_tokens`. [System One](https://docs.ollama.com/api/systemone) uses `POST /v1/systemone` for typed decisions with a decision model.
+
+**Streaming** follows the client API. [Ollama chat](https://docs.ollama.com/api/chat) and [generation](https://docs.ollama.com/api/generate) stream newline-delimited JSON by default. Chat Completions and Responses use server-sent events with `"stream":true`. Set `"stream":false` for one JSON response.
+
+**Only Ollama nodes** handle raw prompts, custom templates, infill (`suffix`), prior `context` tokens, render-only requests and empty requests to load or unload a model. See the [registered routes](src/app.ts), [pass-through tests](tests/pass-through-routes.test.ts) and [translation tests](tests/openai-nodes.test.ts).
 
 ## Unsloth Studio and other OpenAI-compatible nodes
 
@@ -58,9 +80,7 @@ OPENAI_NODES='[{"url":"https://studio.example.com/v1","apiKeyEnv":"STUDIO_API_KE
 - To declare capabilities, use a mapping like `"studio":{"id":"org/model","capabilities":["vision","tools","thinking"],"contextLength":8192}`. List only capabilities the model and server support. An explicit list applies to named requests too. Use `"capabilities":[]` for text-only chat. With no capability metadata, automatic selection assumes basic chat and named requests can still use unadvertised features when no matching replica is known.
 - The router skips non-chat tasks and [models explicitly marked unloaded by Studio](https://github.com/unslothai/unsloth/blob/245ef037383a654fec32e23b317e027d591595a0/studio/backend/routes/inference.py#L41819-L41866). Load the desired model in Studio first.
 
-Point OpenAI clients at the router's `/v1` base URL and Ollama clients at its root URL. The examples below run on the router. From another machine, replace `localhost:8000` with the router's address. Check that `studio` appears in both model lists before sending a prompt.
-
-OpenAI clients receive server-sent events with `"stream":true`. [Ollama chat](https://docs.ollama.com/api/chat) streams newline-delimited JSON by default. Set `"stream":false` on either route for one JSON response.
+The examples below run on the router. From another machine, replace `localhost:8000` with the router's address. Check that `studio` appears in both model lists before sending a prompt.
 
 ```sh
 curl -sS http://localhost:8000/v1/models
@@ -75,15 +95,17 @@ curl -N http://localhost:8000/api/chat \
   -d '{"model":"studio","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-The router translates chat messages, images, function calls, JSON formats, thinking settings, log probabilities and common sampling options. Positive `num_predict` values become `max_tokens`. Ordinary `/api/generate` prompts become chat messages. Raw prompts, custom templates, infill, token contexts, load/unload, embeddings and model management require Ollama. Ollama runner settings such as `keep_alive` and `num_ctx` cannot change the remote server's runtime. Token counts are included when the server supplies usage.
+For Ollama clients, WoLper translates images, function calls, JSON formats, thinking settings, log probabilities and common sampling options. Positive `options.num_predict` values become `max_tokens`. Ollama runner settings such as `keep_alive` and `options.num_ctx` cannot change the remote server's runtime. Token counts are included when the server supplies usage.
 
 For [Ollama tool follow-ups](https://docs.ollama.com/capabilities/tool-calling#tool-calling-with-streaming), include the assistant's `thinking`, `content` and `tool_calls` alongside the tool results. The router maps `thinking` to [Studio's `reasoning_content` field](https://github.com/unslothai/unsloth/blob/245ef037383a654fec32e23b317e027d591595a0/studio/backend/routes/inference.py#L30392-L30413) for models that advertise `thinking` or have returned that field. Configure `thinking` on each compatible replica to preserve history when switching servers.
 
-The router can retry a connection failure before dispatch or an explicit HTTP 429 or 503. It checks that each fallback is still available and enabled. A broken connection during generation or malformed response ends the request without replaying the prompt. If an OpenAI-compatible stream fails, the client receives an error event or JSON line and no success marker. For [multiple choices](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events), each requested index must finish.
+WoLper can retry a failed connection attempt or an explicit HTTP 429 or 503. It checks that each fallback is still available and enabled. A broken connection during generation or a malformed response ends the request without replaying the prompt. A native Ollama stream that ends before `done: true` returns an error line. For [multiple OpenAI choices](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events), WoLper checks every requested index in both streaming and single responses.
 
 ### Waking a sleeping host
 
-Enable Wake-on-LAN on the host. The router can learn its MAC address while it is online and save the last known models with metrics. To wake on first use, add `"mac":"02:00:00:00:00:01"` alongside `url` and `models`, using the actual MAC address. A matching inference request can initiate wake when no live candidate is available. Model listing and health checks send no magic packets. Services on the same MAC share a wake packet and check readiness independently.
+Enable Wake-on-LAN on the host. The router can learn its MAC address while it is online and save the last known models with metrics. To wake on first use, add `"mac":"02:00:00:00:00:01"` alongside `url` and `models`, using the actual MAC address. Model listing and health checks send no magic packets.
+
+WoLper tries live replicas first. If a host fell asleep after its last probe and a chat request cannot connect, that same request can trigger one wake and retry after rediscovery. Services on the same MAC share a wake packet. Requests wait for their own model requirements, so text chat can start while a vision model is still loading.
 
 The router waits up to 90 seconds for a waking OpenAI-compatible service to report a usable model. A rejected API key ends rapid polling for that service. A successful wake starts HTTP keep-alive probes during active requests. These probes cannot guarantee that macOS will stay awake. The router does not start Studio, load weights or control OS sleep.
 
